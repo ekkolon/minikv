@@ -14,3 +14,6 @@ keywords = ["storage", "distributed", "leveldb", "object-store"]
 categories = ["database", "network-programming"]
 
 [workspace.dependencies]
+thiserror = "2"
+base64 = "0.22"
+blake3 = "1.8"
