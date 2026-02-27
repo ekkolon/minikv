@@ -20,6 +20,13 @@ pub enum Error {
     /// A remote volume server returned an unexpected HTTP status code.
     #[error("Remote volume returned {status} for {url}")]
     RemoteStatus { status: u16, url: String },
+
+    /// Rebuild encountered a volume that returned malformed autoindex JSON.
+    #[error("Autoindex JSON parse error for {url}: {source}")]
+    AutoindexParse {
+        url: String,
+        source: serde_json::Error,
+    },
 }
 
 impl From<rusty_leveldb::Status> for Error {

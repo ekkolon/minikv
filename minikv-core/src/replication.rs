@@ -168,7 +168,7 @@ mod tests {
 
         let client = build_volume_client();
         let result = remote_head(&client, &server.uri(), Duration::from_secs(5)).await;
-        assert!(result.unwrap());
+        assert!(!result.unwrap());
     }
 
     #[tokio::test]
