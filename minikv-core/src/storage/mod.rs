@@ -4,6 +4,8 @@
 //! `MetadataStore` trait. This isolates storage concerns from business logic
 //! and allows swapping backends in tests or future implementations.
 
+pub mod leveldb;
+
 use crate::error::Error;
 
 /// A single key-value pair in a metadata store.

@@ -21,3 +21,6 @@ base64 = "0.22"
 blake3 = "1.8"
 dashmap = "6.1"
 tokio = { version = "1.49", default-features = false }
+
+# Chosen over `leveldb` crate which requires C++ LevelDB via FFI.
+rusty-leveldb = "1"
