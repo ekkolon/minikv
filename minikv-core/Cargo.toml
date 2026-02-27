@@ -15,6 +15,7 @@ thiserror.workspace = true
 tracing.workspace = true
 base64 = { workspace = true }
 blake3 = { workspace = true }
+hex = { workspace = true }
 dashmap = { workspace = true }
 rusty-leveldb = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "stream", "json"] }
