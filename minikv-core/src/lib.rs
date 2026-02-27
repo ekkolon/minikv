@@ -3,6 +3,7 @@ pub mod hashing;
 pub mod locking;
 pub mod record;
 pub mod replication;
+pub mod state;
 pub mod storage;
 pub mod volumes;
 

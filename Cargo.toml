@@ -19,6 +19,7 @@ tracing = "0.1"
 
 base64 = "0.22"
 blake3 = "1.8"
+hex = "0.4"
 dashmap = "6.1"
 tokio = { version = "1.49", default-features = false }
 reqwest = { version = "0.13", default-features = false }
