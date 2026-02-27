@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["minikv", "minikv-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "Minimal, S3-compatible distributed key-value store"
+license = "GPL-2.0"
+repository = "https://github.com/ekkolon/minikv"
+readme = "README.md"
+authors = ["Nelson Dominguez <ekkolon@proton.me>"]
+keywords = ["storage", "distributed", "leveldb", "object-store"]
+categories = ["database", "network-programming"]
+
+[workspace.dependencies]
