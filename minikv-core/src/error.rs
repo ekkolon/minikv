@@ -12,6 +12,14 @@ pub enum Error {
     /// A HARD-deleted record was passed to `Record::encode`, which is forbidden.
     #[error("Cannot encode a HARD-deleted record into the database")]
     HardDeleteEncode,
+
+    /// Errors from the reqwest HTTP client used to talk to volume servers.
+    #[error("HTTP client error: {0}")]
+    HttpClient(#[from] reqwest::Error),
+
+    /// A remote volume server returned an unexpected HTTP status code.
+    #[error("Remote volume returned {status} for {url}")]
+    RemoteStatus { status: u16, url: String },
 }
 
 impl From<rusty_leveldb::Status> for Error {
