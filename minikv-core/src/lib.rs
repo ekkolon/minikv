@@ -2,6 +2,7 @@ pub mod error;
 pub mod hashing;
 pub mod locking;
 pub mod record;
+pub mod replication;
 pub mod storage;
 pub mod volumes;
 

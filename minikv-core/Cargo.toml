@@ -17,6 +17,9 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
 rusty-leveldb = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "stream", "json"] }
+bytes = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+wiremock = { workspace = true }
