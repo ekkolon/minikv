@@ -1,6 +1,7 @@
 pub mod error;
 pub mod hashing;
 pub mod locking;
+pub mod rebuild;
 pub mod record;
 pub mod replication;
 pub mod state;
