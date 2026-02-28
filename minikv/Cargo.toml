@@ -11,3 +11,18 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+minikv-core = { workspace = true }
+tracing = { workspace = true }
+dashmap = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+futures = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+axum = { version = "0.7", features = [] }
+quick-xml = { version = "0.31", features = ["serialize"] }
