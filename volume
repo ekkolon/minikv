@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Launch a single nginx DAV volume server.
+#
+# Usage:
+#   ./scripts/start-volume <volume-path> <port>
+#
+# Example:
+#   ./scripts/start-volume /data/disk0 8001
+#   ./scripts/start-volume /data/disk1 8002
+#
+# The script:
+#   1. Creates the volume directory if it doesn't exist.
+#   2. Renders the nginx config template with VOLUME_PATH and VOLUME_PORT.
+#   3. Launches nginx in the foreground (daemon off).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_TEMPLATE="${SCRIPT_DIR}/../config/nginx-volume.conf"
+
+if [[ $# -ne 2 ]]; then
+    echo "Usage: $0 <volume-path> <port>" >&2
+    exit 1
+fi
+
+export VOLUME_PATH="$1"
+export VOLUME_PORT="$2"
+
+if [[ ! -d "${VOLUME_PATH}" ]]; then
+    echo "Creating volume directory: ${VOLUME_PATH}"
+    mkdir -p "${VOLUME_PATH}"
+fi
+
+# Create required nginx temp directories.
+mkdir -p /tmp/nginx-client-body
+
+# Render config template into a temp file (envsubst replaces ${VAR}).
+RENDERED_CONFIG="$(mktemp /tmp/nginx-volume-XXXX.conf)"
+envsubst '${VOLUME_PATH} ${VOLUME_PORT}' < "${CONFIG_TEMPLATE}" > "${RENDERED_CONFIG}"
+
+echo "Starting nginx volume server on port ${VOLUME_PORT}, serving ${VOLUME_PATH}"
+exec nginx -c "${RENDERED_CONFIG}"
