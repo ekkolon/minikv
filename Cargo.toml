@@ -14,6 +14,8 @@ keywords = ["storage", "distributed", "leveldb", "object-store"]
 categories = ["database", "network-programming"]
 
 [workspace.dependencies]
+minikv-core = { path = "minikv-core" }
+
 thiserror = "2"
 tracing = "0.1"
 
@@ -26,8 +28,9 @@ dashmap = "6.1"
 tokio = { version = "1.49", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 bytes = { version = "1.11" }
-
-# Chosen over `leveldb` crate which requires C++ LevelDB via FFI.
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+futures = "0.3"
 rusty-leveldb = "1"
 
 # Testing
