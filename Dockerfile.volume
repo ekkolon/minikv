@@ -1,0 +1,18 @@
+# =============================================================================
+# nginx volume node for minikv
+#
+# Uses alpine base so nginx and nginx-mod-http-dav-ext are installed from
+# the same apk repo and are guaranteed version-matched.
+#
+# Package name on Alpine 3.19: nginx-mod-http-dav-ext (NOT nginx-mod-dav-ext)
+# =============================================================================
+FROM alpine:3.19
+
+RUN apk add --no-cache nginx nginx-mod-http-dav-ext
+
+RUN mkdir -p /data /tmp/nginx-client-body /tmp/nginx-volume \
+    && chown -R nginx:nginx /data /tmp/nginx-client-body /tmp/nginx-volume
+
+EXPOSE 8080
+
+CMD ["nginx", "-c", "/etc/nginx/nginx.conf", "-g", "daemon off;"]

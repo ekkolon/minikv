@@ -1,0 +1,35 @@
+# Rust build artifacts — never send to Docker daemon
+target/
+**/*.rs.bk
+
+# Git internals
+.git/
+.gitignore
+.gitattributes
+
+# Development tooling
+.vscode/
+.idea/
+*.code-workspace
+
+# CI/CD artifacts
+.github/
+.gitlab-ci.yml
+
+# Documentation (not needed in image)
+docs/
+*.md
+!README.md
+
+# Test fixtures (not needed in production image)
+**/tests/fixtures/
+**/tests/snapshots/
+
+# Local dev overrides
+docker-compose.override.yml
+.env
+.env.*
+
+# Temporary files
+*.tmp
+*.log
