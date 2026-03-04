@@ -27,9 +27,9 @@ WORKDIR /build
 # -----------------------------------------------------------------------------
 FROM chef AS planner
 
+# Copy workspace manifests, preserving folder structure
 COPY Cargo.toml Cargo.lock ./
-COPY minikv ./minikv
-COPY minikv-core ./minikv-core
+COPY crates ./crates
 
 RUN cargo chef prepare --recipe-path recipe.json
 
@@ -48,10 +48,7 @@ COPY --from=planner /build/recipe.json recipe.json
 
 RUN cargo chef cook --release --recipe-path recipe.json
 
-COPY Cargo.toml Cargo.lock ./
-COPY minikv ./minikv
-COPY minikv-core ./minikv-core
-COPY config ./config
+COPY . .
 
 # Enforce strict compilation rules.
 ENV RUSTFLAGS="-D warnings -D unsafe_code"
@@ -75,7 +72,7 @@ LABEL org.opencontainers.image.licenses="MIT"
 COPY --from=builder /build/target/release/minikv /usr/local/bin/minikv
 
 # Copy nginx reference configuration (for operators).
-COPY --from=builder /build/config/nginx-volume.conf /etc/minikv/nginx-volume.conf
+COPY --from=builder /build/nginx/nginx-volume.conf /etc/minikv/nginx-volume.conf
 
 # Working directory for the metadata database.
 # This path must be mounted as a volume in production.
