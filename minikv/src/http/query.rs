@@ -7,13 +7,13 @@
 //! Supported query forms:
 //!
 //! - `?list[&start=X][&limit=N]`
-//!     Lists active (non-deleted) keys under the provided prefix.
+//!   Lists active (non-deleted) keys under the provided prefix.
 //!
 //! - `?unlinked[&start=X][&limit=N]`
-//!     Lists soft-deleted keys under the provided prefix.
+//!   Lists soft-deleted keys under the provided prefix.
 //!
 //! - `?list-type=2&prefix=X`
-//!     Provides an S3-compatible XML listing.
+//!   Provides an S3-compatible XML listing.
 //!
 //! Listing is prefix-based and backed by a metadata scan (`scan_prefix`).
 //! Results are filtered by deletion state at decode time.
