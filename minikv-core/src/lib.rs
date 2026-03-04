@@ -26,14 +26,14 @@
 //!
 //! # High-Level Architecture
 //!
-//! - `hashing`   — Key-to-path and volume scoring primitives.
-//! - `volumes`   — Replica selection and rebalance detection.
-//! - `record`    — On-disk metadata encoding format.
-//! - `storage`   — Metadata storage abstraction.
-//! - `replication` — HTTP primitives for volume interaction.
-//! - `rebuild`   — Metadata reconstruction from volumes.
-//! - `rebalance` — Migration to ideal replica sets.
-//! - `locking`   — Per-key concurrency control.
+//! - `hashing`     : Key-to-path and volume scoring primitives.
+//! - `volumes`     : Replica selection and rebalance detection.
+//! - `record`      : On-disk metadata encoding format.
+//! - `storage`     : Metadata storage abstraction.
+//! - `replication` : HTTP primitives for volume interaction.
+//! - `rebuild`     : Metadata reconstruction from volumes.
+//! - `rebalance`   : Migration to ideal replica sets.
+//! - `locking`     : Per-key concurrency control.
 //!
 //! This crate is intended to be embedded in a higher-level service.
 

@@ -1,3 +1,17 @@
+//! HTTP API wiring for the minikv coordinator.
+//!
+//! This crate provides the Axum router and request entry points that
+//! expose the minikv HTTP interface.
+//!
+//! All object paths are routed through a single catch-all handler
+//! (`/*key`). The handler internally dispatches based on HTTP method
+//! and query parameters, including support for non-standard methods
+//! such as `UNLINK` and `REBALANCE`.
+//!
+//! `build_router` constructs the `Router` and attaches shared
+//! `AppState`, which contains configuration, metadata store access,
+//! locking, and volume topology.
+
 pub mod handlers;
 pub mod query;
 pub mod s3;

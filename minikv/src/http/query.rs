@@ -1,12 +1,27 @@
-/// Query parameter parsing and list/unlinked operations.
-///
-/// Handles GET requests with a query string, which are routing differently
-/// from plain GET (redirect) requests.
-///
-/// Supported operations:
-/// - `?list[&start=X][&limit=N]`       list active keys under prefix
-/// - `?unlinked[&start=X][&limit=N]`   list soft-deleted keys
-/// - `?list-type=2&prefix=X`           S3-style listing
+//! Query handling for list-style operations.
+//!
+//! This module processes GET requests that include a query string.
+//! Plain GET requests (without a query) are handled elsewhere and
+//! result in object redirects.
+//!
+//! Supported query forms:
+//!
+//! - `?list[&start=X][&limit=N]`
+//!     Lists active (non-deleted) keys under the provided prefix.
+//!
+//! - `?unlinked[&start=X][&limit=N]`
+//!     Lists soft-deleted keys under the provided prefix.
+//!
+//! - `?list-type=2&prefix=X`
+//!     Provides an S3-compatible XML listing.
+//!
+//! Listing is prefix-based and backed by a metadata scan (`scan_prefix`).
+//! Results are filtered by deletion state at decode time.
+//!
+//! `start` acts as a cursor (lexicographic lower bound).
+//! `limit` bounds the number of returned keys. A hard cap of
+//! `MAX_KEYS` prevents unbounded responses.
+
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -17,14 +32,25 @@ use tracing::debug;
 use minikv_core::record::Deleted;
 use minikv_core::state::AppState;
 
-/// JSON response for list operations.
+/// JSON response body returned by `?list` and `?unlinked`.
+///
+/// `next` is a continuation cursor. It is empty if no further
+/// results are available.
+///
+/// `keys` contains UTF-8 representations of matching object keys.
 #[derive(Debug, Serialize)]
 pub struct ListResponse {
     pub next: String,
     pub keys: Vec<String>,
 }
 
-/// Query parameters common to list and unlinked operations.
+/// Optional query parameters used by `?list` and `?unlinked`.
+///
+/// `start` is a lexicographic cursor. Keys strictly smaller than
+/// this value are skipped.
+///
+/// `limit` bounds the number of keys returned. If omitted,
+/// all matching keys up to `MAX_KEYS` may be returned.
 #[allow(unused)]
 #[derive(Debug, Deserialize)]
 pub struct ListParams {
@@ -32,15 +58,20 @@ pub struct ListParams {
     pub limit: Option<usize>,
 }
 
-/// Maximum number of keys returned in a single list response before a
-/// 413 (Payload Too Large) is returned.  Matches Go's hard limit of 1,000,000.
+/// Absolute upper bound on keys returned in a single response.
+///
+/// If this limit is exceeded during iteration, the request
+/// fails with `413 Payload Too Large`.
 const MAX_KEYS: usize = 1_000_000;
 
-/// Handle a GET request that has a non-empty query string.
+/// Entry point for GET requests with a non-empty query string.
 ///
-/// Dispatches to:
-/// - S3-style listing (`?list-type=2`)
-/// - Our own `?list` / `?unlinked` operations
+/// Dispatches based on query parameters:
+///
+/// - `?list-type=2` → S3-compatible XML listing
+/// - `?list` / `?unlinked` → JSON listing
+///
+/// Any other query results in `403 Forbidden`.
 pub async fn handle_query(state: Arc<AppState>, key_prefix: &[u8], raw_query: &str) -> Response {
     // S3-style listing: ?list-type=2&prefix=...
     if raw_query.contains("list-type=2") {
@@ -56,7 +87,15 @@ pub async fn handle_query(state: Arc<AppState>, key_prefix: &[u8], raw_query: &s
     }
 }
 
-/// Handle `?list` and `?unlinked` queries.
+/// Handles `?list` and `?unlinked` queries.
+///
+/// Performs a prefix scan over metadata, applies cursor and limit,
+/// filters by deletion state, and returns a JSON response.
+///
+/// Returns:
+/// - `200 OK` with JSON body on success
+/// - `413 Payload Too Large` if `MAX_KEYS` is exceeded
+/// - `500 Internal Server Error` on metadata or encoding failure
 async fn handle_list(
     state: Arc<AppState>,
     key_prefix: &[u8],
@@ -131,7 +170,13 @@ async fn handle_list(
         .into_response()
 }
 
-/// Handle `?list-type=2` S3-style listing.
+/// Handles `?list-type=2` S3-style listing.
+///
+/// Extends the provided prefix with the S3 `prefix` parameter,
+/// scans metadata, filters out deleted records, and returns
+/// a minimal XML response compatible with S3 clients.
+///
+/// Only active (non-deleted) keys are included.
 async fn handle_s3_list(state: Arc<AppState>, key_prefix: &[u8], raw_query: &str) -> Response {
     // Append the S3 `prefix` parameter to our key prefix.
     let s3_prefix = extract_param(raw_query, "prefix").unwrap_or_default();
@@ -170,7 +215,12 @@ async fn handle_s3_list(state: Arc<AppState>, key_prefix: &[u8], raw_query: &str
         .into_response()
 }
 
-/// Extract a named query parameter from a raw query string.
+/// Extracts a query parameter from a raw query string.
+///
+/// The query string is not URL-decoded. This function performs
+/// a simple `key=value` match split by `&`.
+///
+/// Returns `None` if the parameter is not present.
 fn extract_param(raw_query: &str, name: &str) -> Option<String> {
     for part in raw_query.split('&') {
         if let Some((k, v)) = part.split_once('=')
