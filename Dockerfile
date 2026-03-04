@@ -1,32 +1,29 @@
-# =============================================================================
-# minikv - Multi-Stage Dockerfile
+# minikv multi-stage Dockerfile
 #
-# Stages:
-#   1. chef      - installs cargo-chef for dependency caching
-#   2. planner   - computes the dependency recipe
-#   3. builder   - compiles dependencies (cached), then the binary
-#   4. runtime   - minimal distroless image with only the binary
+# Build stages:
+#   1. chef     - installs cargo-chef for dependency layer caching
+#   2. planner  - computes the dependency recipe
+#   3. builder  - compiles dependencies (cached) and the binary
+#   4. runtime  - minimal distroless image containing only the binary
 #
-# BLAKE3 hashing requires no external C libs - fully pure Rust.
-# rusty-leveldb is pure Rust - no libleveldb.so dependency.
-# Final image has zero shell, zero package manager, zero attack surface.
-# =============================================================================
+# BLAKE3 and rusty-leveldb are pure Rust implementations.
+# No external C libraries are required at runtime.
+# The final image contains no shell and no package manager.
 
 # -----------------------------------------------------------------------------
 # Stage 1: chef
-# Installs cargo-chef for layer-cached dependency compilation.
+# Installs cargo-chef for reproducible dependency caching.
 # -----------------------------------------------------------------------------
 FROM rust:1.88-slim-bookworm AS chef
 
-# Install cargo-chef for reproducible dependency caching
 RUN cargo install cargo-chef --locked
 
 WORKDIR /build
 
 # -----------------------------------------------------------------------------
 # Stage 2: planner
-# Computes the dependency recipe from Cargo.toml + Cargo.lock.
-# This layer only re-runs when dependencies change.
+# Generates the dependency recipe from Cargo manifests.
+# This layer changes only when dependency definitions change.
 # -----------------------------------------------------------------------------
 FROM chef AS planner
 
@@ -38,68 +35,62 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # -----------------------------------------------------------------------------
 # Stage 3: builder
-# Compiles dependencies first (cached layer), then the application.
+# Compiles dependencies first (cached), then the application.
 # -----------------------------------------------------------------------------
 FROM chef AS builder
 
-# Build-time dependencies only - no runtime C libs needed.
-# rusty-leveldb and blake3 are both pure Rust.
+# Build-time dependencies only.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=planner /build/recipe.json recipe.json
 
-# Compile dependencies - this layer is cached unless Cargo.toml/lock changes
 RUN cargo chef cook --release --recipe-path recipe.json
 
-# Copy full source and compile the application binary
 COPY Cargo.toml Cargo.lock ./
 COPY minikv ./minikv
 COPY minikv-core ./minikv-core
 COPY config ./config
 
-# Build release binary
-# RUSTFLAGS for correctness: deny unused, warn on unsafe
+# Enforce strict compilation rules.
 ENV RUSTFLAGS="-D warnings -D unsafe_code"
 
+# Build release binary and strip symbols.
 RUN cargo build --release --locked \
     && strip target/release/minikv
 
 # -----------------------------------------------------------------------------
-# Stage 4: Distroless image runtime
+# Stage 4: runtime
+# Distroless base image containing only required runtime components.
 # -----------------------------------------------------------------------------
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
-# Metadata
 LABEL org.opencontainers.image.title="minikv"
-LABEL org.opencontainers.image.description="Tiny distributed key value store in pure Rust"
+LABEL org.opencontainers.image.description="Distributed key value store in Rust"
 LABEL org.opencontainers.image.source="https://github.com/ekkolon/minikv"
 LABEL org.opencontainers.image.licenses="MIT"
 
-# Copy the stripped binary from builder
+# Copy compiled binary.
 COPY --from=builder /build/target/release/minikv /usr/local/bin/minikv
 
-# Copy nginx config (used by operators, not the binary itself)
+# Copy nginx reference configuration (for operators).
 COPY --from=builder /build/config/nginx-volume.conf /etc/minikv/nginx-volume.conf
 
-# Data directory for LevelDB - must be mounted as a volume in production
-# The nonroot user (uid=65532) must own this path
+# Working directory for the metadata database.
+# This path must be mounted as a volume in production.
 WORKDIR /data
 
-# Expose the default server port
-# Override with: minikv server --port <port>
+# Default server port. Can be overridden via CLI flag.
 EXPOSE 3000
 
-# Run as nonroot (distroless nonroot image sets this by default)
-# UID 65532 - no shell, no sudo, no privilege escalation possible
+# Run as non-root user (UID 65532).
 USER nonroot
 
-# Default entrypoint - subcommand must be passed at runtime:
+# Entry point. Subcommand must be provided at runtime, for example:
 #   docker run minikv server --port 3000 --db /data --volumes ...
 #   docker run minikv rebuild ...
 #   docker run minikv rebalance ...
 ENTRYPOINT ["/usr/local/bin/minikv"]
 
-# No default CMD - operator must provide subcommand explicitly.
-# This prevents accidental runs with wrong configuration.
+# No default CMD. A subcommand must be specified explicitly.
