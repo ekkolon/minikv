@@ -1,39 +1,78 @@
-/// HTTP request handlers
-///
-/// All standard and custom methods (UNLINK, REBALANCE) are handled here.
-///
-/// # Method dispatch
-/// ```text
-/// GET / HEAD   → 302 redirect to volume server (after probe)
-/// PUT          → write to replicas
-/// POST ?uploads      → initiate multipart
-/// POST ?uploadId=X   → complete multipart
-/// POST ?delete       → batch delete
-/// DELETE       → hard delete (requires prior UNLINK if protect=true)
-/// UNLINK       → soft delete
-/// REBALANCE    → move key to ideal volumes
-/// GET ?list    → list active keys
-/// GET ?unlinked→ list soft-deleted keys
-/// ```
-use std::sync::Arc;
+//! HTTP request handlers.
+//!
+//! This module exposes the single entry point for all object routes
+//! (`/*key`) and dispatches based on HTTP method and query parameters.
+//!
+//! The handler coordinates:
+//! - per-key locking for mutating operations,
+//! - metadata reads/writes via `AppState`,
+//! - replica selection and rebalance,
+//! - redirect construction (302 or X-Accel-Redirect),
+//! - multipart upload lifecycle,
+//! - soft and hard deletion.
+//!
+//! ## Method semantics
+//!
+//! GET / HEAD  
+//!     Look up metadata, probe volumes, and redirect to a reachable
+//!     replica. Returns 404 if the key is soft-deleted, hard-deleted,
+//!     or unreachable on all volumes (unless a fallback is configured).
+//!
+//! PUT  
+//!     Writes a new object to the ideal replica set. Overwrites are
+//!     rejected. Also handles multipart part uploads.
+//!
+//! POST ?uploads  
+//!     Initiates a multipart upload and returns an upload ID.
+//!
+//! POST ?uploadId=X  
+//!     Completes a multipart upload by concatenating parts and writing
+//!     the final object to replicas.
+//!
+//! POST ?delete  
+//!     Batch delete under a prefix.
+//!
+//! DELETE  
+//!     Hard delete. If `protect=true`, requires a prior UNLINK.
+//!
+//! UNLINK  
+//!     Soft delete. Metadata remains but the key is treated as absent.
+//!
+//! REBALANCE  
+//!     Moves the object to its ideal replica set if needed.
+//!
+//! GET ?list / ?unlinked  
+//!     Query endpoints for active and soft-deleted keys.
+//!
+//! ## Concurrency model
+//!
+//! Mutating operations acquire a per-key lock using `KeyLock`.
+//! Multipart part uploads are locked per `(key, partNumber)`.
+//!
+//! ## Redirect modes
+//!
+//! - In 302 mode, clients are redirected directly to a volume server.
+//! - In X-Accel-Redirect mode, nginx performs an internal redirect and
+//!   serves the object while preserving coordinator-provided headers.
+
+use crate::http::query::handle_query;
+use crate::http::s3::{CompleteMultipartUpload, Delete};
 
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use rand::seq::SliceRandom;
-use tracing::{debug, info, instrument, warn};
-use uuid::Uuid;
-
-use crate::http::query::handle_query;
-use crate::http::s3::{CompleteMultipartUpload, Delete};
 use minikv_core::hashing::key_to_path;
 use minikv_core::rebalance::rebalance_key;
 use minikv_core::record::Deleted;
 use minikv_core::replication::remote_head;
 use minikv_core::state::AppState;
 use minikv_core::volumes::key_to_volume;
+use rand::seq::SliceRandom;
+use std::sync::Arc;
+use tracing::{debug, info, instrument, warn};
+use uuid::Uuid;
 
 /// Top-level axum handler for all routes (`/*key`).
 ///
@@ -187,7 +226,7 @@ async fn handle_get_head(state: &AppState, key: &[u8], _method: &Method) -> Resp
     // are discarded by nginx unless we use the variable persistence trick:
     //
     //   1. We set X-Content-Type on the coordinator response.
-    //   2. nginx captures it as $upstream_http_x_content_type — this variable
+    //   2. nginx captures it as $upstream_http_x_content_type. This variable
     //      persists across the internal redirect (same ngx_http_request_t).
     //   3. The internal /accel/ location uses:
     //        proxy_hide_header Content-Type;
@@ -203,7 +242,7 @@ async fn handle_get_head(state: &AppState, key: &[u8], _method: &Method) -> Resp
         resp_builder = resp_builder
             .header(axum::http::header::CONTENT_TYPE, ct.as_str())
             // X-Content-Type persists as $upstream_http_x_content_type
-            // across nginx's internal redirect — see nginx-frontend.conf.
+            // across nginx's internal redirect. See nginx-frontend.conf.
             .header("X-Content-Type", ct.as_str());
     }
 

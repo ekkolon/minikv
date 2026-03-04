@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_short_hash() {
-        // HASH prefix followed by only 10 hex chars — must fail
+        // HASH prefix followed by only 10 hex chars
         let bad = b"HASH0123456789hello";
         assert!(Record::decode(bad).is_err());
     }

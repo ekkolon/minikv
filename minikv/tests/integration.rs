@@ -1,13 +1,9 @@
+//! Integration tests
+//!
+//! Each test spins up a real axum server with an in-memory metadata store
+//! and wiremock volume servers, then exercises the full HTTP flow.
+
 use std::collections::{BTreeMap, HashMap};
-/// Integration tests
-///
-/// Each test spins up a real axum server with an in-memory metadata store
-/// and wiremock volume servers, then exercises the full HTTP flow.
-///
-/// # Running
-/// ```sh
-/// cargo test --test integration
-/// ```
 use std::sync::Arc;
 use std::time::Duration;
 

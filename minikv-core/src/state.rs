@@ -62,7 +62,7 @@ pub struct AppState {
     /// public-facing address (e.g. `"localhost:8001"`).
     ///
     /// Built once at startup from `--volumes` + `--public-volumes`.
-    /// Empty when `--public-volumes` is not set — Location headers will
+    /// Empty when `--public-volumes` is not set. Location headers will
     /// then use internal addresses unchanged (correct for bare-metal).
     pub vol_rewrite: HashMap<String, String>,
 

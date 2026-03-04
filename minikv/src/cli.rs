@@ -1,10 +1,10 @@
-/// CLI definition for `minikv`.
-///
-/// # Subcommands
-/// - `server`              run the HTTP metadata coordinator
-/// - `rebuild`             reconstruct LevelDB from volume server autoindex
-/// - `rebalance`           move all keys to their ideal volume set
-/// - `print-nginx-config`  emit the nginx volume server config to stdout
+//! CLI definition for `minikv`.
+//!
+//! # Subcommands
+//! - `server`              run the HTTP metadata coordinator
+//! - `rebuild`             reconstruct LevelDB from volume server autoindex
+//! - `rebalance`           move all keys to their ideal volume set
+
 use std::path::PathBuf;
 use std::time::Duration;
 

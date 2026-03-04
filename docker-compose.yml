@@ -1,20 +1,16 @@
-# =============================================================================
-# minikv-rs — Docker Compose
+# minikv-rs Docker Compose configuration
 #
-# All three nginx volume containers listen on port 8080 internally.
-# docker-compose maps them to distinct host ports (8001/8002/8003).
-# The minikv coordinator addresses them by their container hostnames on 8080.
+# Each volume container listens on port 8080 internally.
+# docker-compose maps them to distinct host ports (8001, 8002, 8003).
+# The coordinator connects to volumes via container DNS names on port 8080.
 #
 # Usage:
-#   docker compose up --build        # build + start everything
+#   docker compose up --build
 #   docker compose run minikv rebuild
 #   docker compose run minikv rebalance
-# =============================================================================
 
 services:
-  # ---------------------------------------------------------------------------
-  # Frontend nginx — public entry point, handles X-Accel-Redirect
-  # ---------------------------------------------------------------------------
+  # Frontend nginx. Public entry point. Handles X-Accel-Redirect.
   frontend:
     image: nginx:1.25-alpine
     ports:
@@ -30,7 +26,7 @@ services:
 
   minikv-init:
     image: busybox:1.36
-    command: [ "sh", "-c", "chown -R 65532:65532 /data" ]
+    command: ["sh", "-c", "chown -R 65532:65532 /data"]
     volumes:
       - minikv-db:/data
     restart: "no"
@@ -45,19 +41,20 @@ services:
       - server
       - --port=3000
       - --db=/data/db
-      # Internal addresses — used by coordinator to replicate object writes
+      # Internal volume addresses used for replication.
       - --volumes=volume1:8080,volume2:8080,volume3:8080
-      # Public addresses — returned in Location headers to clients
-      # Must map 1:1 to --volumes in the same order
+      # Public volume addresses returned to clients.
+      # Must match --volumes positionally.
       - --public-volumes=localhost:8001,localhost:8002,localhost:8003
       - --replicas=3
       - --subvolumes=10
       - --voltimeout=1s
       - --protect
       - --checksum
-      # Enable X-Accel-Redirect: GET/HEAD returns X-Accel-Redirect header
-      # instead of 302. The frontend nginx intercepts it and streams the
-      # object body with the correct Content-Type from stored metadata.
+      # Enable X-Accel-Redirect mode.
+      # GET and HEAD return X-Accel-Redirect instead of 302.
+      # The frontend nginx performs the internal redirect and streams
+      # the object with coordinator-provided metadata headers.
       - --accel-redirect
     ports:
       - "3000:3000"
@@ -92,8 +89,11 @@ services:
     networks:
       - minikv-net
     healthcheck:
-      # Lightweight TCP check — confirms the coordinator is accepting connections.
-      test: [ "CMD-SHELL", "wget -qO- http://localhost:3000/ 2>&1 | grep -qv 'Connection refused'" ]
+      test:
+        [
+          "CMD-SHELL",
+          "wget -qO- http://localhost:3000/ 2>&1 | grep -qv 'Connection refused'",
+        ]
       interval: 5s
       timeout: 2s
       retries: 5
@@ -113,7 +113,7 @@ services:
     networks:
       - minikv-net
     healthcheck:
-      test: [ "CMD", "wget", "-qO-", "http://localhost:8080/" ]
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/"]
       interval: 5s
       timeout: 2s
       retries: 5
@@ -133,7 +133,7 @@ services:
     networks:
       - minikv-net
     healthcheck:
-      test: [ "CMD", "wget", "-qO-", "http://localhost:8080/" ]
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/"]
       interval: 5s
       timeout: 2s
       retries: 5

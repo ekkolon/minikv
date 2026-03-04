@@ -1,10 +1,11 @@
-/// S3-compatible XML request body parsing.
-///
-/// Handles two S3 API shapes:
-/// - `CompleteMultipartUpload`     finalize a multipart upload.
-/// - `Delete`                      batch-delete multiple objects.
-///
-/// Uses `quick-xml` with serde for zero-copy XML deserialization.
+//! S3-compatible XML request body parsing.
+//!
+//! Handles two S3 API shapes:
+//! - `CompleteMultipartUpload`     finalize a multipart upload.
+//! - `Delete`                      batch-delete multiple objects.
+//!
+//! Uses `quick-xml` with serde for zero-copy XML deserialization.
+
 use serde::Deserialize;
 
 use crate::error::Error;
