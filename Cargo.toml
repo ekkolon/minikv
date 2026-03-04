@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["minikv", "minikv-core"]
+members = ["crates/minikv", "crates/minikv-core"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,7 +14,7 @@ keywords = ["storage", "distributed", "leveldb", "object-store"]
 categories = ["database", "network-programming"]
 
 [workspace.dependencies]
-minikv-core = { path = "minikv-core" }
+minikv-core = { path = "crates/minikv-core" }
 
 thiserror = "2"
 tracing = "0.1"
