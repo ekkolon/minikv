@@ -1,20 +1,18 @@
 ---
 name: Feature request
-about: Suggest an idea for this project
-title: ''
+about: Propose a change to minikv
 labels: enhancement
-assignees: ''
-
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+## Use case
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+What are you trying to store or operate? Where does the current behavior fall short?
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+## Proposed behavior
 
-**Additional context**
-Add any other context or screenshots about the feature request here.
+Show the command, HTTP exchange or Rust API you would like to use. Describe how it
+should work with existing objects and clients, including failure cases.
+
+## Alternatives
+
+What have you tried, and what tradeoffs would you accept?

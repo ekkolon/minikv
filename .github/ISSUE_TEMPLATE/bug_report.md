@@ -1,38 +1,22 @@
 ---
 name: Bug report
-about: Create a report to help us improve
-title: "[BUG]"
+about: Report a reproducible storage, CLI or HTTP problem
 labels: bug
-assignees: ''
-
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+## What happened?
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+Describe the expected and observed behavior, including the HTTP status or CLI exit code.
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+## How can we reproduce it?
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+Provide the smallest sequence of commands or requests that demonstrates the problem.
+Use disposable data. Remove credentials, private hostnames, object names and upload IDs
+from logs and examples.
 
-**Desktop (please complete the following information):**
- - OS: [e.g. iOS]
- - Browser [e.g. chrome, safari]
- - Version [e.g. 22]
+## Environment
 
-**Smartphone (please complete the following information):**
- - Device: [e.g. iPhone6]
- - OS: [e.g. iOS8.1]
- - Browser [e.g. stock browser, safari]
- - Version [e.g. 22]
-
-**Additional context**
-Add any other context about the problem here.
+- minikv version or commit
+- Operating system and installation method
+- Volume count, replica count and subvolume count
+- Redirect mode and nginx version, if applicable

@@ -1,153 +1,79 @@
-# minikv-rs Docker Compose configuration
-#
-# Each volume container listens on port 8080 internally.
-# docker-compose maps them to distinct host ports (8001, 8002, 8003).
-# The coordinator connects to volumes via container DNS names on port 8080.
-#
-# Usage:
-#   docker compose up --build
-#   docker compose run minikv rebuild
-#   docker compose run minikv rebalance
+# Local development cluster. Only the frontend is published to the host.
+x-volume: &volume
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.volume
+  networks: [minikv-net]
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
+    interval: 5s
+    timeout: 2s
+    retries: 5
+  restart: unless-stopped
 
 services:
-  # Frontend nginx. Public entry point. Handles X-Accel-Redirect.
   frontend:
-    image: nginx:1.25-alpine
+    image: nginx:1.30-alpine
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./nginx/nginx-frontend.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      minikv:
-        condition: service_started
-    networks:
-      - minikv-net
+    depends_on: [minikv]
+    networks: [minikv-net]
     restart: unless-stopped
 
   minikv-init:
-    image: busybox:1.36
-    command: ["sh", "-c", "chown -R 65532:65532 /data"]
+    image: busybox:1.37
+    command: ["chown", "65532:65532", "/data"]
     volumes:
       - minikv-db:/data
+    network_mode: none
     restart: "no"
+
   minikv:
     build:
       context: .
       dockerfile: docker/Dockerfile
       target: runtime
     image: minikv:local
-    container_name: minikv
-    command:
-      - server
-      - --port=3000
-      - --db=/data/db
-      # Internal volume addresses used for replication.
-      - --volumes=volume1:8080,volume2:8080,volume3:8080
-      # Public volume addresses returned to clients.
-      # Must match --volumes positionally.
-      - --public-volumes=localhost:8001,localhost:8002,localhost:8003
-      - --replicas=3
-      - --subvolumes=10
-      - --voltimeout=1s
-      - --protect
-      - --checksum
-      # Enable X-Accel-Redirect mode.
-      # GET and HEAD return X-Accel-Redirect instead of 302.
-      # The frontend nginx performs the internal redirect and streams
-      # the object with coordinator-provided metadata headers.
-      - --accel-redirect
-    ports:
-      - "3000:3000"
+    command: [server, --protect, --accel-redirect]
+    environment:
+      MINIKV_DB: /data/db
+      MINIKV_VOLUMES: volume1:8080,volume2:8080,volume3:8080
+      MINIKV_REPLICAS: "3"
+      MINIKV_SUBVOLUMES: "10"
     volumes:
       - minikv-db:/data/db
     depends_on:
       minikv-init:
         condition: service_completed_successfully
       volume1:
-        condition: service_started
+        condition: service_healthy
       volume2:
-        condition: service_started
+        condition: service_healthy
       volume3:
-        condition: service_started
-    environment:
-      RUST_LOG: "minikv=info,tower_http=debug"
+        condition: service_healthy
     restart: unless-stopped
-    networks:
-      - minikv-net
+    networks: [minikv-net]
 
   volume1:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.volume
-    image: minikv-volume:local
-    container_name: volume1
-    ports:
-      - "8001:8080" # localhost:8001 → volume1:8080 (matches --public-volumes[0])
+    <<: *volume
     volumes:
-      - ./nginx/nginx-volume.conf:/etc/nginx/nginx.conf:ro
       - volume1-data:/data
-    networks:
-      - minikv-net
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "wget -qO- http://localhost:3000/ 2>&1 | grep -qv 'Connection refused'",
-        ]
-      interval: 5s
-      timeout: 2s
-      retries: 5
-    restart: unless-stopped
-
   volume2:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.volume
-    image: minikv-volume:local
-    container_name: volume2
-    ports:
-      - "8002:8080" # localhost:8002 → volume2:8080 (matches --public-volumes[1])
+    <<: *volume
     volumes:
-      - ./nginx/nginx-volume.conf:/etc/nginx/nginx.conf:ro
       - volume2-data:/data
-    networks:
-      - minikv-net
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/"]
-      interval: 5s
-      timeout: 2s
-      retries: 5
-    restart: unless-stopped
-
   volume3:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.volume
-    image: minikv-volume:local
-    container_name: volume3
-    ports:
-      - "8003:8080" # localhost:8003 → volume3:8080 (matches --public-volumes[2])
+    <<: *volume
     volumes:
-      - ./nginx/nginx-volume.conf:/etc/nginx/nginx.conf:ro
       - volume3-data:/data
-    networks:
-      - minikv-net
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/"]
-      interval: 5s
-      timeout: 2s
-      retries: 5
-    restart: unless-stopped
 
 volumes:
   minikv-db:
-    driver: local
   volume1-data:
-    driver: local
   volume2-data:
-    driver: local
   volume3-data:
-    driver: local
 
 networks:
   minikv-net:

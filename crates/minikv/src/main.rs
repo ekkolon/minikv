@@ -40,7 +40,7 @@ async fn run(command: Command) -> Result<(), Error> {
 
     match command {
         Command::PrintNginxConfig => {
-            std::io::stdout().write_all(include_bytes!("../../../nginx/nginx-volume.conf"))?;
+            std::io::stdout().write_all(include_bytes!("../assets/nginx-volume.conf"))?;
         }
         Command::Server(args) => {
             validate_server(&args)?;

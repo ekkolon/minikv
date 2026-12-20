@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Exercise a running, disposable Compose cluster through the frontend.
+set -euo pipefail
+
+root=http://127.0.0.1:8080
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+key="smoke/$(basename "$work")"
+url="$root/$key"
+
+# Wait for the coordinator without retrying mutations.
+curl --fail --silent --show-error --retry 10 --retry-connrefused \
+    "$root/smoke/?list" --output /dev/null
+
+expect_status() {
+    local expected=$1 actual
+    shift
+    actual=$(curl --silent --show-error --max-time 30 --write-out '%{http_code}' \
+        --dump-header "$work/headers" --output "$work/body" "$@")
+    if [[ $actual != "$expected" ]]; then
+        printf 'Expected HTTP %s, received %s\n' "$expected" "$actual" >&2
+        exit 1
+    fi
+}
+
+expect_status 404 "$root/accel/volume1:8080/"
+expect_status 201 --request PUT --header 'Content-Type: text/plain' --data-binary hello "$url"
+expect_status 200 "$url"
+printf hello | cmp - "$work/body"
+test "$(grep -ic '^Content-Type:' "$work/headers")" = 1
+grep -iq '^Content-Type: text/plain' "$work/headers"
+grep -iq '^Content-Blake3: ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f' "$work/headers"
+grep -iq '^Key-Balance: balanced' "$work/headers"
+expect_status 204 --request REBALANCE "$url"
+expect_status 403 --request DELETE "$url"
+expect_status 204 --request UNLINK "$url"
+expect_status 404 "$url"
+expect_status 204 --request DELETE "$url"

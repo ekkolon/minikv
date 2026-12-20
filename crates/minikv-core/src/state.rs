@@ -25,7 +25,7 @@ pub struct AppState {
     /// Ordered list of all volume server addresses.
     pub volumes: Vec<String>,
 
-    /// Optional fallback server for keys not found on any volume.
+    /// Optional fallback for absent keys in redirect mode.
     pub fallback: Option<String>,
 
     /// Number of replicas to write per PUT.

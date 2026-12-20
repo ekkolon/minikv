@@ -1,42 +1,29 @@
 #!/usr/bin/env bash
-# Launch a single nginx DAV volume server.
-#
-# Usage:
-#   ./scripts/start-volume <volume-path> <port>
-#
-# Example:
-#   ./scripts/start-volume /data/disk0 8001
-#   ./scripts/start-volume /data/disk1 8002
-#
-# The script:
-#   1. Creates the volume directory if it doesn't exist.
-#   2. Renders the nginx config template with VOLUME_PATH and VOLUME_PORT.
-#   3. Launches nginx in the foreground (daemon off).
-
+# Run a loopback-only volume with the current user's nginx installation.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_TEMPLATE="${SCRIPT_DIR}/../config/nginx-volume.conf"
-
-if [[ $# -ne 2 ]]; then
-    echo "Usage: $0 <volume-path> <port>" >&2
-    exit 1
+if [[ $# != 2 || ! $2 =~ ^[1-9][0-9]{0,4}$ ]] || (( $2 > 65535 )); then
+    echo "Usage: $0 <directory> <port>" >&2
+    exit 2
+fi
+template=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../crates/minikv/assets" && pwd)/nginx-volume.conf
+mkdir -p -- "$1"
+root=$(cd -- "$1" && pwd -P)
+if [[ ! $root =~ ^/[a-zA-Z0-9_./-]+$ || $root == / ]]; then
+    echo "Use a dedicated volume directory containing only letters, digits, dots, slashes, dashes and underscores." >&2
+    exit 2
 fi
 
-export VOLUME_PATH="$1"
-export VOLUME_PORT="$2"
-
-if [[ ! -d "${VOLUME_PATH}" ]]; then
-    echo "Creating volume directory: ${VOLUME_PATH}"
-    mkdir -p "${VOLUME_PATH}"
-fi
-
-# Create required nginx temp directories.
-mkdir -p /tmp/nginx-client-body
-
-# Render config template into a temp file (envsubst replaces ${VAR}).
-RENDERED_CONFIG="$(mktemp /tmp/nginx-volume-XXXX.conf)"
-envsubst '${VOLUME_PATH} ${VOLUME_PORT}' < "${CONFIG_TEMPLATE}" > "${RENDERED_CONFIG}"
-
-echo "Starting nginx volume server on port ${VOLUME_PORT}, serving ${VOLUME_PATH}"
-exec nginx -c "${RENDERED_CONFIG}"
+run=$(mktemp -d /tmp/minikv-volume.XXXXXXXX)
+trap 'rm -rf -- "$run"' EXIT
+sed -e '/^user nginx;/d' \
+    -e "s|listen 8080 |listen 127.0.0.1:$2 |" \
+    -e "s|root /data;|root $root;|" \
+    -e "s|/tmp/nginx-|$run/nginx-|g" \
+    -e "/^http {/a\\
+    proxy_temp_path $run/proxy; fastcgi_temp_path $run/fastcgi; uwsgi_temp_path $run/uwsgi; scgi_temp_path $run/scgi;" \
+    "$template" > "$run/nginx.conf"
+nginx -p "$run/" -c "$run/nginx.conf" -g 'daemon off;' &
+pid=$!
+trap 'kill -QUIT "$pid" 2>/dev/null || true' INT TERM
+wait "$pid" || wait "$pid"

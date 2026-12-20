@@ -1,170 +1,217 @@
 # minikv
 
-A distributed key-value store written in Rust.
+minikv stores object bodies on nginx WebDAV servers and keeps their locations in
+one LevelDB database. A Rust coordinator handles writes, selects replicas and
+routes reads. The frontend can stream a replica directly to the client.
 
-**minikv** stores keys and metadata in LevelDB and object bytes on nginx WebDAV volume servers. Each object is replicated across a configurable number of volumes. The server handles routing, replication, and metadata; nginx handles the data.
+Use minikv on a trusted network. **The coordinator and volumes have no built-in
+authentication or TLS.** Anyone with access to a volume can read, replace or
+delete its files. Keep the volumes private and enforce authentication and
+authorization at the frontend. The Compose example binds to loopback.
 
-## Architecture
+## Try it locally
 
-```txt
-Client
-  |
-  v
-frontend nginx (port 8080)        <- X-Accel-Redirect proxy
-  |  proxy_pass ->
-  v
-minikv server (port 3000)         <- metadata, routing, replication
-  |  replicates to ->
-  +-- volume1 nginx (port 8080)   <- nginx DAV object storage
-  +-- volume2 nginx (port 8080)
-  +-- volume3 nginx (port 8080)
+With Docker Compose v2, run these commands from the repository root.
+
+```sh
+docker compose up --build --wait
+url=http://127.0.0.1:8080/photos/example.txt
+
+curl -i -X PUT -H 'Content-Type: text/plain' --data-binary 'hello' "$url"
+curl -i "$url"
+curl -I "$url"
+curl 'http://127.0.0.1:8080/photos/?list'
 ```
 
-**GET/HEAD flow:** The server looks up the key in LevelDB, probes volume servers to find a live replica, then returns `X-Accel-Redirect` to the frontend nginx. nginx fetches the object body directly from the volume server and streams it to the client. The server is not in the data path for reads. Response headers (`Content-Type`, `Content-Blake3`, `Key-Balance`) come from stored metadata.
+The PUT returns `201`. The GET returns `hello` with its media type and BLAKE3
+digest. Repeating the PUT returns `403` because the key is already live.
 
-**PUT flow:** The server writes a soft-delete sentinel to LevelDB, replicates the object body to all replica volumes, optionally computes a BLAKE3 checksum, then marks the key as fully present.
+The example enables deletion protection. Hide the object first, then remove its
+replicas and metadata.
 
-## Hashing
-
-BLAKE3 is used for all content-addressing (`key_to_path`) and volume selection (`key_to_volume`).
-
-> The hash function determines the physical layout of all stored data. Changing it after data is written is a breaking change and requires a full rebalance.
-
-## Record Wire Format
-
-Each LevelDB value encodes object metadata as a compact byte string:
-
-```txt
-[DELETED][HASH<64hex>][TYPE<mimetype>|]<vol1>,<vol2>,...
+```sh
+curl -i -X UNLINK "$url"
+curl -i -X DELETE "$url"
+docker compose down
 ```
 
-- `DELETED` - present if soft-deleted (UNLINK has been called)
-- `HASH<64hex>` - BLAKE3-256 hex digest, present when `--checksum` is enabled
-- `TYPE<mimetype>|` - MIME type terminated by `|`, present when `Content-Type` was supplied on PUT
-- Remaining bytes - comma-separated volume addresses (`host:port/svXX`)
+Compose uses named volumes for the database and three WebDAV servers.
+`docker compose down` preserves them. All three replicas share the same host.
+
+## Build and run
+
+Install Rust with rustup. The repository pins Rust 1.100.1. A C compiler and
+CMake may be needed to build the TLS dependencies.
+
+```sh
+cargo build --locked --release --bin minikv
+./target/release/minikv server --help
+```
+
+For a single-volume example on Linux, install nginx with the HTTP DAV module.
+In one terminal, run the volume as an unprivileged user.
+
+```sh
+./scripts/volume ./data/volume1 8001
+```
+
+In a second terminal, start the coordinator. It listens on all IPv4 interfaces.
+Restrict inbound connections before running it outside an isolated environment.
+
+```sh
+./target/release/minikv server --db ./data/metadata \
+  --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
+```
+
+In this mode, GET and HEAD return a `302` redirect. Use `curl -L` to follow it.
+The volume serves raw bytes. Read the stored media type and digest from the
+coordinator response before following the redirect.
+
+### Configuration
+
+The `server`, `rebuild` and `rebalance` commands share the following options.
+
+| Option | Environment variable | Meaning |
+| --- | --- | --- |
+| `--db` | `MINIKV_DB` | Required LevelDB directory |
+| `--volumes` | `MINIKV_VOLUMES` | Required comma-separated list of distinct HTTP hosts with optional ports, without schemes or paths |
+| `--replicas` | `MINIKV_REPLICAS` | Copies per object, from 1 to the volume count. Default 3 |
+| `--subvolumes` | `MINIKV_SUBVOLUMES` | Shards per volume, from 1 to 256. Default 10. Use 1 for an unsharded layout |
+| `--voltimeout` | `MINIKV_VOLTIMEOUT` | Positive HEAD timeout per replica. Default `1s`. Also accepts `500ms` or milliseconds as an integer |
+
+Server options include `--port` (default 3000), `--protect`, `--checksum=false`
+(checksums default to enabled) and `--verbose`. Run `minikv server --help` for
+their environment variables.
+
+- **Direct redirects** require clients to reach a read-only endpoint for each
+  volume. Supply `--public-volumes` in the same order as `--volumes` to rewrite
+  the hosts. An optional `--fallback` host receives redirects for absent keys.
+  Hidden records and unavailable replicas never trigger a fallback.
+- **Internal redirects** require `--accel-redirect` and a frontend such as
+  [the nginx example](nginx/nginx-frontend.conf). Keep the internal location's
+  host allowlist in sync with the volumes. The example reserves `/accel/` for
+  internal requests. Run `minikv print-nginx-config` for the volume configuration.
 
 ## HTTP API
 
-| Method      | Path                             | Description                                                             |
-| ----------- | -------------------------------- | ----------------------------------------------------------------------- |
-| `PUT`       | `/<key>`                         | Store an object. Supply `Content-Type` for correct MIME metadata.       |
-| `GET`       | `/<key>`                         | Retrieve an object (via X-Accel-Redirect or 302).                       |
-| `HEAD`      | `/<key>`                         | Returns metadata headers without body.                                  |
-| `DELETE`    | `/<key>`                         | Hard delete. Requires prior `UNLINK` when `--protect` is set.           |
-| `UNLINK`    | `/<key>`                         | Soft delete.                                                            |
-| `REBALANCE` | `/<key>`                         | Move a single key to its ideal volume set.                              |
-| `GET`       | `/<prefix>?list`                 | List active keys under prefix. Accepts `&start=X` and `&limit=N`.       |
-| `GET`       | `/<prefix>?unlinked`             | List soft-deleted keys under prefix. Accepts `&start=X` and `&limit=N`. |
-| `GET`       | `/<prefix>?list-type=2&prefix=X` | S3-style XML key listing.                                               |
-| `POST`      | `/<key>?uploads`                 | Initiate multipart upload. Returns an upload ID.                        |
-| `POST`      | `/<key>?uploadId=X`              | Complete multipart upload.                                              |
-| `POST`      | `/<key>?delete`                  | Batch delete (XML body).                                                |
+Use a nonempty UTF-8 path and percent-encode reserved characters. The coordinator
+uses the decoded path without the leading slash as the key. Each request body
+is limited to 2 MiB. Concurrent writes to the same key can return `409`.
 
-### Response Headers
+| Request | Behavior |
+| --- | --- |
+| `PUT /key` | Store a nonempty body. Returns `201` after all replicas acknowledge it. Supply `Content-Type` to store the media type without parameters |
+| `GET /key`, `HEAD /key` | Probe replicas in random order. Return `404` for a hidden or absent key, subject to fallback, and `503` if no recorded replica responds successfully |
+| `UNLINK /key` | Hide the key and retain its files. Returns `204` |
+| `DELETE /key` | Remove files and metadata. Returns `204`. With protection enabled, a live key returns `403` |
+| `REBALANCE /key` | Reconcile one live key with the configured placement. Returns `204` on success |
+| `GET /prefix?list` | List live keys matching the byte prefix |
+| `GET /prefix?unlinked` | List hidden keys, including interrupted writes |
+| `GET /bucket/?list-type=2&prefix=photos%2F` | Return matching bucket-relative keys as XML. Supports `max-keys` and `continuation-token` |
+| `POST /prefix?delete` | Delete up to 1,000 relative keys in order. Stops on the first failure. Earlier deletions remain in effect |
 
-| Header           | Present on | Description                                               |
-| ---------------- | ---------- | --------------------------------------------------------- |
-| `Content-Type`   | GET, HEAD  | MIME type from stored metadata                            |
-| `Content-Blake3` | GET, HEAD  | BLAKE3-256 hex digest of object body                      |
-| `Key-Balance`    | GET, HEAD  | `balanced` or `unbalanced`                                |
-| `Key-Volumes`    | GET, HEAD  | Comma-separated list of volume addresses holding replicas |
+JSON listings return `{"keys":["photos/a"],"next":"photos/b"}`. Pass the
+URL-encoded `next` value as `start` to include that key on the next page.
+An empty `next` ends the listing. The default and maximum page size is 1,000.
+Use `limit` to request fewer keys. Listings can change between pages.
 
-## Running with Docker Compose
+A batch delete body such as `<Delete><Object><Key>a</Key></Object></Delete>`
+sent to `/photos?delete` targets `photos/a`. Protection applies to each key.
 
-```bash
-docker compose up --build
+### Multipart uploads
+
+The XML operations implement a subset of S3 request shapes. AWS request signing
+and full S3 client compatibility are outside this API.
+
+1. Send `POST /key?uploads` with the object's media type. Save the returned
+   `UploadId`.
+2. Send each nonempty part to `PUT /key?uploadId=ID&partNumber=N`. Use numbers
+   from 1 through 10,000. Reusing a number replaces that part.
+3. Send `POST /key?uploadId=ID` with the desired part numbers in strictly
+   increasing order. For example, to concatenate parts 1 and 2, send the XML below.
+
+```xml
+<CompleteMultipartUpload>
+  <Part><PartNumber>1</PartNumber></Part>
+  <Part><PartNumber>2</PartNumber></Part>
+</CompleteMultipartUpload>
 ```
 
-Services start in dependency order: volume nodes -> server -> frontend nginx.
+Completion returns `201`. A failed completion retains the parts for retry.
+Abort with `DELETE /key?uploadId=ID`. Sessions are bound to their key and expire
+after one hour of inactivity or a restart. The coordinator allows 128 sessions,
+32 MiB per object and 64 MiB of staged parts, charging at least 1 KiB per part.
+Completion buffers an additional copy. A full upload pool returns `503`.
 
-The only externally exposed port is **8080** (frontend nginx). Volume nodes and the server are internal to the Docker network.
+## Storage and recovery
 
-### PUT an object
+**Back up LevelDB and the volume data together.** The coordinator is a single
+point of failure. If a database write fails, the coordinator refuses further
+database operations until it is restarted. Check the disk and restore a known
+good backup if needed. The LevelDB engine can report some table read failures
+as missing keys, so a missing key alone does not establish that its data was
+deleted.
 
-```bash
-curl -X PUT -H "Content-Type: image/png" \
-     --data-binary @photo \
-     http://localhost:8080/mybucket/photo
+Stop writes and take a consistent backup before upgrading or
+changing placement. Run only one process against each database directory.
+
+- **Write visibility.** A write first stores a hidden record, then sends the
+  body to each volume and publishes the live record. Failed writes can leave
+  hidden records and partial copies. Retry with the same placement or delete
+  the hidden key. A PUT can reuse a hidden key. Protection only gates DELETE.
+- **Integrity.** The coordinator records the BLAKE3 digest on write by default.
+  `Content-Blake3` reports that stored digest. Reads probe with HEAD and stream
+  from nginx without rehashing the body. Clients that need verification must
+  compare the received bytes with the digest.
+- **Placement.** The first two BLAKE3 digest bytes of the key select two
+  directory levels. The remaining path is standard Base64 of the key. Embedded
+  slashes can create subdirectories. New writes reject empty or oversized
+  filename components. Keep volume names stable because placement depends on
+  their exact spelling.
+
+### Change replica placement
+
+Keep old volumes reachable until migration succeeds. Stop the coordinator and
+run `rebalance` with the existing database and the desired topology. For example,
+after adding a second local volume on port 8002, run the following command.
+
+```sh
+./target/release/minikv rebalance --db ./data/metadata \
+  --volumes 127.0.0.1:8001,127.0.0.1:8002 --replicas 2 --subvolumes 1
 ```
 
-It is recommended to supply a `Content-Type` header on **PUT**. It is stored in LevelDB and returned on subsequent GET/HEAD requests, allowing clients and browsers to handle the response correctly without guessing the format. Objects stored without one will be served as `application/octet-stream`.
+Restart the server with those same arguments. Rebalance skips hidden records,
+checks copied data against any stored digest and retains the media type.
+It uses HEAD for already balanced replicas. A nonzero exit indicates incomplete
+work. Resolve the volume or database error and rerun the command.
 
-### GET an object
+### Recover from lost metadata
 
-```bash
-curl http://localhost:8080/mybucket/photo -o photo
+Prefer restoring a database backup. If none is available, stop the coordinator
+and scan the nginx JSON directory listings into an **empty, separate directory**.
+
+```sh
+./target/release/minikv rebuild --db ./data/recovered \
+  --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
 ```
 
-### Inspect metadata
+Discard partial output after an error. Rebuild cannot recover digests, media
+types or deletion state. It can expose unlinked objects, stale copies and
+interrupted writes. Inspect the recovered keys and verify replica contents
+before serving the recovered database.
 
-```bash
-curl -I http://localhost:8080/mybucket/photo
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo doc --locked --workspace --no-deps
 ```
 
-### Soft delete then hard delete
-
-```bash
-curl -X UNLINK http://localhost:8080/mybucket/photo
-curl -X DELETE http://localhost:8080/mybucket/photo
-```
-
-## CLI Reference
-
-```txt
-minikv <COMMAND>
-
-Commands:
-  server     Run the HTTP server
-  rebuild    Reconstruct LevelDB from volume server autoindex
-  rebalance  Move all keys to their ideal volume set
-```
-
-### server
-
-```txt
---db <PATH>                    LevelDB directory            [env: MINIKV_DB]
---volumes <host:port,...>      Volume server addresses      [env: MINIKV_VOLUMES]
---replicas <N>                 Replica count (default: 3)   [env: MINIKV_REPLICAS]
---subvolumes <N>               Shard count (default: 10)    [env: MINIKV_SUBVOLUMES]
---voltimeout <duration>        Volume probe timeout         [env: MINIKV_VOLTIMEOUT]
---port <N>                     Listen port (default: 3000)  [env: MINIKV_PORT]
---public-volumes <host:port,>  External volume addresses    [env: MINIKV_PUBLIC_VOLUMES]
---fallback <host:port>         Fallback for missing keys    [env: MINIKV_FALLBACK]
---protect                      Require UNLINK before DELETE [env: MINIKV_PROTECT]
---checksum                     Store BLAKE3 digest on PUT   [env: MINIKV_CHECKSUM]
---accel-redirect               Use X-Accel-Redirect mode    [env: MINIKV_ACCEL_REDIRECT]
--v, --verbose                  Structured debug logging     [env: MINIKV_VERBOSE]
-```
-
-All flags can be set via environment variables. Duration values accept `1s`, `500ms`.
-
-### rebuild
-
-Reconstructs LevelDB by scanning nginx autoindex JSON listings on all volume servers. **Destructive**: clears the existing DB before scanning. Use when LevelDB is lost but volume data is intact.
-
-`Content-Type` metadata cannot be recovered during rebuild. It exists only in LevelDB, never on volume servers. Affected objects will be served as `application/octet-stream` until re-PUT with a `Content-Type` header.
-
-### rebalance
-
-Moves all keys to their ideal volume set as computed by the current `--volumes` list. Run after adding or removing volume servers.
-
-## Consistency Model
-
-- **PUT** is atomic at the record level. The key is marked soft-deleted (in-progress sentinel) before any volume write, and marked fully present only after all replicas succeed. A crash mid-write leaves a soft-deleted key that can be cleaned up manually.
-- **No read-after-write guarantee across replicas.** GET probes volumes in random order and returns the first live replica.
-- **Rebalance** clears the stored hash for the moved object. The body is not re-verified during rebalance.
-- **Soft delete (UNLINK)** removes the key from client visibility immediately. The object bytes remain on volume servers until a hard DELETE is issued.
-
-## Content-Type and X-Accel-Redirect
-
-When `--accel-redirect` is enabled the server returns `X-Accel-Redirect` instead of `302`. The frontend nginx intercepts this, fetches the object body from the volume server internally, and sends it to the client. Because the body comes from nginx's internal subrequest rather than the server response, headers are carried across via nginx variable persistence:
-
-1. The server sets `X-Content-Type: image/png` on its response.
-2. nginx captures this as `$upstream_http_x_content_type`, a variable that persists across the internal redirect.
-3. The `/accel/` location suppresses the volume's `Content-Type` and replaces it with `$upstream_http_x_content_type`.
-
-In plain `302` mode, the server sets `Content-Type` on the redirect response and the client receives it on HEAD. The GET redirect goes to the volume server which returns `application/octet-stream` regardless of stored metadata. This is a known limitation of redirect mode.
+Run `./scripts/test-compose` against a disposable Compose cluster to exercise
+the frontend, replication, metadata headers and protected deletion.
 
 ## License
 
-GNU General Public License v2 (GPLv2). See [`LICENSE`](./LICENSE).
+[GNU General Public License v2.0](LICENSE)

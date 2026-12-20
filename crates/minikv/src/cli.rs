@@ -74,7 +74,7 @@ pub struct ServerArgs {
     #[arg(long, env = "MINIKV_PORT", default_value = "3000")]
     pub port: u16,
 
-    /// Optional fallback server for keys missing from all volumes.
+    /// Fallback for absent metadata in 302 mode. Hidden objects never use it.
     #[arg(long, env = "MINIKV_FALLBACK")]
     pub fallback: Option<String>,
 

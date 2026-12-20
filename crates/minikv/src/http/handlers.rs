@@ -189,11 +189,13 @@ async fn read(state: &AppState, key: &str) -> Result<Response, StatusCode> {
     if let Some(hash) = record.hash {
         response = response.header("Content-Blake3", hash);
     }
-    if let Some(media) = record.content_type {
-        response = response
-            .header(header::CONTENT_TYPE, &media)
-            .header("X-Content-Type", media);
-    }
+    response = response.header(
+        header::CONTENT_TYPE,
+        record
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream"),
+    );
 
     record.volumes.shuffle(&mut rand::rng());
     let path = key_to_path(key.as_bytes());
