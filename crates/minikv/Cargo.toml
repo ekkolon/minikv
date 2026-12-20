@@ -2,6 +2,7 @@
 name = "minikv"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -22,16 +23,14 @@ thiserror = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-futures = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "fs", "signal"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-axum = { version = "0.7", features = [] }
-quick-xml = { version = "0.31", features = ["serialize"] }
+axum = "0.8"
+quick-xml = { version = "0.42", features = ["serialize"] }
 
 [dev-dependencies]
-tower-util = { version = "0.3" }
-minikv-core = { workspace = true }
-wiremock = "0.6"
+tower = { version = "0.5", features = ["util"] }
+wiremock.workspace = true

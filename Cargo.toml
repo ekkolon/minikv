@@ -5,8 +5,9 @@ members = ["crates/minikv", "crates/minikv-core"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Minimal, S3-compatible distributed key-value store"
-license = "GPL-2.0"
+rust-version = "1.100.1"
+description = "Replicated object store with a LevelDB metadata coordinator"
+license = "GPL-2.0-only"
 repository = "https://github.com/ekkolon/minikv"
 readme = "README.md"
 authors = ["Nelson Dominguez <ekkolon@proton.me>"]
@@ -14,24 +15,22 @@ keywords = ["storage", "distributed", "leveldb", "object-store"]
 categories = ["database", "network-programming"]
 
 [workspace.dependencies]
-minikv-core = { path = "crates/minikv-core" }
+minikv-core = { version = "0.1.0", path = "crates/minikv-core" }
 
 thiserror = "2"
 tracing = "0.1"
 
 serde = "1"
 serde_json = "1"
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1.8"
-hex = "0.4"
-dashmap = "6.1"
-tokio = { version = "1.49", default-features = false }
+dashmap = "6.2"
+tokio = { version = "1.55", default-features = false }
 reqwest = { version = "0.13", default-features = false }
-bytes = { version = "1.11" }
+bytes = { version = "1.12" }
 uuid = { version = "1", features = ["v4"] }
-rand = "0.8"
-futures = "0.3"
-rusty-leveldb = "1"
+rand = "0.10"
+rusty-leveldb = "4"
 
 # Testing
 wiremock = "0.6"

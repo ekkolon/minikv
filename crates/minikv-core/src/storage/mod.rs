@@ -35,10 +35,25 @@ pub trait MetadataStore: Send + Sync {
     /// ordered lexicographically by key.
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KeyValuePair>, Error>;
 
+    /// Return at most `limit` matching entries, beginning at `start` (inclusive).
+    /// Persistent backends should seek directly to the lower bound.
+    fn scan_page(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KeyValuePair>, Error> {
+        Ok(self
+            .scan_prefix(prefix)?
+            .into_iter()
+            .filter(|(key, _)| key.as_slice() >= start)
+            .take(limit)
+            .collect())
+    }
+
     /// Return all key-value pairs in the store.
     fn scan_all(&self) -> Result<Vec<KeyValuePair>, Error>;
 
     /// Remove all entries in the store.
-    /// Primarily used by `rebuild_all` to regenerate the database from scratch.
     fn delete_all(&self) -> Result<(), Error>;
 }

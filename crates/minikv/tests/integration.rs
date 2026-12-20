@@ -16,7 +16,7 @@ use minikv_core::state::AppState;
 use minikv_core::{Error, KeyValuePair, MetadataStore};
 use minikv_server::http::build_router;
 use std::sync::Mutex;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
