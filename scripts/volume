@@ -18,7 +18,7 @@ run=$(mktemp -d /tmp/minikv-volume.XXXXXXXX)
 trap 'rm -rf -- "$run"' EXIT
 sed -e '/^user nginx;/d' \
     -e "s|listen 8080 |listen 127.0.0.1:$2 |" \
-    -e "s|root /data;|root $root;|" \
+    -e "s|/data|$root|g" \
     -e "s|/tmp/nginx-|$run/nginx-|g" \
     -e "/^http {/a\\
     proxy_temp_path $run/proxy; fastcgi_temp_path $run/fastcgi; uwsgi_temp_path $run/uwsgi; scgi_temp_path $run/scgi;" \

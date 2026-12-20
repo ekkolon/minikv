@@ -38,6 +38,29 @@ docker compose down
 Compose uses named volumes for the database and three WebDAV servers.
 `docker compose down` preserves them. All three replicas share the same host.
 
+### Coordinator failover
+
+Compose starts two coordinator processes with `--wait-for-lock`. Only the
+process holding the exclusive lock on `coordinator.lock` opens SQLite and
+listens for requests. If it exits, the other process acquires the lock and
+publishes a new Unix socket for nginx. Both use the same local directory and
+settings. The frontend mounts only the socket directory, read-only.
+In-progress uploads retain their committed parts.
+
+Requests can fail during takeover. Check the key and its digest before retrying
+an interrupted completion. A blocked process can keep the lock until it exits.
+This setup tolerates a process crash. The host, disk and frontend remain shared
+failure points. Do not put the database on a network filesystem or delete the
+lock file. Stop **both** processes for maintenance.
+
+```sh
+docker compose stop frontend minikv standby
+```
+
+On Unix, `--socket PATH` replaces the TCP listener. Reserve the socket directory
+for one cluster. The socket grants access to the process owner and its group.
+Match the coordinator group to the nginx worker group (GID 101 in Compose).
+
 ## Build and run
 
 Install Rust with rustup. The repository pins Rust 1.100.1. A C compiler and
@@ -137,11 +160,21 @@ and full S3 client compatibility are outside this API.
 </CompleteMultipartUpload>
 ```
 
-Completion returns `201`. A failed completion retains the parts for retry.
-Abort with `DELETE /key?uploadId=ID`. Sessions are bound to their key and expire
-after one hour of inactivity or a restart. The coordinator allows 128 sessions,
-32 MiB per object and 64 MiB of staged parts, charging at least 1 KiB per part.
-Completion buffers an additional copy. A full upload pool returns `503`.
+Completion returns `201`. If replication fails, retry with the same upload ID.
+Abort with `DELETE /key?uploadId=ID`. Sessions are bound to their key, survive a
+restart and expire after one hour of inactivity. Expired parts are reclaimed
+on startup and during subsequent uploads. A full pool returns `503`.
+
+Each part can hold 2 MiB. The maximum object size is 20,000 MiB across 10,000
+parts. The coordinator accepts up to 128 sessions and stores parts in
+`uploads.sqlite3` in the database directory. Set `--upload-budget` or
+`MINIKV_UPLOAD_BUDGET` in bytes to limit staged data across all uploads. The
+default is 32 GiB, with a minimum charge of 1 KiB per part.
+
+Allow additional disk space for SQLite journals, indexes and one temporary
+file per concurrent completion. Each completion verifies the selected parts,
+writes them in order to the temporary file and streams it to each replica.
+Provision the volume servers for the full object size as well.
 
 ## Storage and recovery
 
@@ -235,7 +268,9 @@ cargo doc --locked --workspace --no-deps
 ```
 
 Run `./scripts/test-compose` against a disposable Compose cluster to exercise
-the frontend, replication, metadata headers and protected deletion.
+the frontend, replication, metadata headers, deletion and a 34 MiB upload.
+On a fresh cluster, add `--failover` to kill the active coordinator midway through the upload and
+verify that its peer completes the same session.
 
 ## License
 

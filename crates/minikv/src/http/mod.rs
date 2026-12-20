@@ -18,11 +18,15 @@ use tokio::sync::Semaphore;
 use multipart::Uploads;
 
 /// Route nonempty UTF-8 object paths. A router and its clones share upload sessions.
-pub fn build_router(state: Arc<AppState>) -> Router {
+///
+/// Uploads persist in the metadata directory when the backend provides one.
+/// `upload_budget` limits the total charge for staged parts in bytes.
+pub fn build_router(state: Arc<AppState>, upload_budget: i64) -> Result<Router, Error> {
+    let uploads = Uploads::open(state.db.directory(), upload_budget)?;
     let capacity = Arc::new(Semaphore::new(32));
-    Router::new()
+    Ok(Router::new()
         .route("/{*key}", any(handlers::handle))
-        .layer(Extension(Uploads::default()))
+        .layer(Extension(uploads))
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let capacity = capacity.clone();
@@ -50,7 +54,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 }
             },
         ))
-        .with_state(state)
+        .with_state(state))
 }
 
 fn status(error: Error) -> StatusCode {

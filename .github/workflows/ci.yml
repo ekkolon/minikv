@@ -60,7 +60,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker compose up --build --wait --wait-timeout 90
-      - run: bash scripts/test-compose
+      - run: bash scripts/test-compose --failover
       - if: failure()
         run: docker compose logs --no-color --tail=100
       - if: always()

@@ -1062,6 +1062,7 @@ name = "minikv"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "bytes",
  "clap",
  "form_urlencoded",
@@ -1069,8 +1070,10 @@ dependencies = [
  "minikv-core",
  "quick-xml",
  "rand 0.10.5",
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tower",

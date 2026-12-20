@@ -8,6 +8,34 @@ trap 'rm -rf -- "$work"' EXIT
 key="smoke/$(basename "$work")"
 url="$root/$key"
 
+# Only run on an isolated cluster. Both processes share the metadata directory.
+listening() {
+    docker compose logs --no-log-prefix "$1" | grep 'listening' >/dev/null
+}
+
+fail_over() {
+    local active=minikv peer=standby
+    if ! listening minikv; then
+        active=standby
+        peer=minikv
+    fi
+    listening "$active"
+    if listening "$peer"; then
+        echo "Failover test requires a fresh Compose cluster" >&2
+        exit 1
+    fi
+    docker compose kill -s SIGKILL "$active"
+    for _ in {1..30}; do
+        if listening "$peer" && curl -fsS "$root/smoke/?list" -o /dev/null; then
+            docker compose start "$active"
+            return
+        fi
+        sleep 1
+    done
+    echo "Standby failed to take over" >&2
+    exit 1
+}
+
 # Wait for the coordinator without retrying mutations.
 curl --fail --silent --show-error --retry 10 --retry-connrefused \
     "$root/smoke/?list" --output /dev/null
@@ -35,4 +63,29 @@ expect_status 204 --request REBALANCE "$url"
 expect_status 403 --request DELETE "$url"
 expect_status 204 --request UNLINK "$url"
 expect_status 404 "$url"
+expect_status 204 --request DELETE "$url"
+
+# Verify assembly and ordering across 17 full-size parts.
+url="$url/multipart"
+expect_status 200 --request POST --header 'Content-Type: application/x-test' "$url?uploads"
+id=$(sed -n 's|.*<UploadId>\([^<]*\)</UploadId>.*|\1|p' "$work/body")
+[[ $id =~ ^[0-9a-f-]{36}$ ]]
+upload="$url?uploadId=$id"
+printf '<CompleteMultipartUpload>' > "$work/manifest"
+for number in {1..17}; do
+    if [[ ${1:-} == --failover && $number == 9 ]]; then
+        fail_over
+    fi
+    dd if=/dev/urandom of="$work/part" bs=1M count=2 status=none
+    cat "$work/part" >> "$work/expected"
+    expect_status 200 --request PUT --data-binary "@$work/part" "$upload&partNumber=$number"
+    printf '<Part><PartNumber>%d</PartNumber></Part>' "$number" >> "$work/manifest"
+done
+printf '</CompleteMultipartUpload>' >> "$work/manifest"
+expect_status 201 --request POST --data-binary "@$work/manifest" "$upload"
+expect_status 200 "$url"
+cmp "$work/expected" "$work/body"
+grep -iq '^Content-Type: application/x-test' "$work/headers"
+grep -Eiq '^Content-Blake3: [0-9a-f]{64}' "$work/headers"
+expect_status 204 --request UNLINK "$url"
 expect_status 204 --request DELETE "$url"
