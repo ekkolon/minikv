@@ -4,9 +4,10 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tracing::warn;
 
-use crate::replication::{remote_delete, remote_get, remote_head, remote_put};
+use crate::body::{Body, download};
+use crate::replication::{remote_delete, remote_head};
 use crate::volumes::validate_placement;
-use crate::{AppState, Deleted, Error, key_to_path, key_to_volume};
+use crate::{AppState, Deleted, Error, key_to_volume};
 
 /// Move a live object under its write lock. Preserve its checksum and media type.
 ///
@@ -21,7 +22,7 @@ pub async fn rebalance_key(state: &AppState, key: &str) -> Result<(), Error> {
         return Err(Error::NotFound);
     }
     let ideal = key_to_volume(key, &state.volumes, state.replicas, state.subvolumes);
-    let path = key_to_path(key);
+    let path = record.path(key);
     let url = |v: &str| format!("http://{v}{path}");
     let client = &state.http_client;
     let mut reachable = Vec::new();
@@ -46,22 +47,39 @@ pub async fn rebalance_key(state: &AppState, key: &str) -> Result<(), Error> {
         if body.is_some() && (record.hash.is_none() || !ideal.contains(volume)) {
             continue;
         }
-        let Ok(bytes) = remote_get(client, &url(volume)).await else {
-            continue;
+        let mut file = if body.is_none() {
+            let tmp = match state.db.directory() {
+                Some(dir) => tempfile::tempfile_in(dir)?,
+                None => tempfile::tempfile()?,
+            };
+            Some(tokio::fs::File::from_std(tmp))
+        } else {
+            None
+        };
+        let (length, digest) = match download(client, &url(volume), file.as_mut()).await {
+            Ok(info) => info,
+            Err(Error::HttpClient(_) | Error::RemoteStatus { .. }) => continue,
+            Err(error) => return Err(error),
         };
         if let Some(expected) = &record.hash
-            && !blake3::hash(&bytes).to_hex().eq_ignore_ascii_case(expected)
+            && !digest.to_hex().eq_ignore_ascii_case(expected)
         {
             warn!(volume, "replica checksum mismatch");
             continue;
         }
         valid.push(volume);
-        body.get_or_insert(bytes);
+        if let Some(file) = file {
+            body = Some(Body::File {
+                file,
+                length,
+                digest,
+            });
+        }
     }
     let body = body.ok_or(Error::Unavailable)?;
     for v in &ideal {
         if !valid.contains(&v) && (record.hash.is_some() || !reachable.contains(v)) {
-            remote_put(client, &url(v), body.clone()).await?;
+            body.put(client, &url(v)).await?;
         }
     }
     let retired: Vec<_> = record

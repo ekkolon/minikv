@@ -1,10 +1,10 @@
 //! Shared coordinator configuration and serialized object mutations.
 
 use crate::Error;
-use crate::hashing::key_to_path;
-use crate::replication::{remote_delete, remote_put};
+use crate::replication::remote_delete;
 use crate::storage::KeyValuePair;
 use crate::volumes::{key_to_volume, validate_placement};
+use crate::{body::Body, journal};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::storage::MetadataStore;
 
 /// Central application state, shared via `Arc<AppState>`.
 pub struct AppState {
-    /// LevelDB metadata store, behind a trait for testability.
+    /// Metadata backend. The server uses SQLite on a local disk.
     pub db: Arc<dyn MetadataStore>,
 
     /// Per-key write lock map. This is used to prevent concurrent PUT/DELETE on the same key.
@@ -68,7 +68,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    async fn storage<T: Send + 'static>(
+    pub(crate) async fn storage<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&dyn MetadataStore) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
@@ -100,6 +100,7 @@ impl AppState {
     }
 
     pub(crate) async fn put_record(&self, key: &[u8], record: &Record) -> Result<(), Error> {
+        journal::publish(self, key, Some(record), &record.volumes).await?;
         let key = key.to_vec();
         let value = record.encode()?;
         self.storage(move |db| db.put(&key, &value)).await
@@ -114,6 +115,45 @@ impl AppState {
         body: bytes::Bytes,
         content_type: Option<String>,
     ) -> Result<(), Error> {
+        self.write_body(key, Body::Small(body), content_type).await
+    }
+
+    /// Replicate a seekable file without buffering it in memory.
+    ///
+    /// The caller must exclusively own the file and supply its verified digest.
+    pub async fn write_file(
+        &self,
+        key: &str,
+        file: tokio::fs::File,
+        length: u64,
+        digest: blake3::Hash,
+        content_type: Option<String>,
+    ) -> Result<(), Error> {
+        if length == 0 || length > crate::MAX_OBJECT_BYTES || file.metadata().await?.len() != length
+        {
+            return Err(Error::Integrity("invalid staged object length"));
+        }
+        self.write_body(
+            key,
+            Body::File {
+                file,
+                length,
+                digest,
+            },
+            content_type,
+        )
+        .await
+    }
+
+    async fn write_body(
+        &self,
+        key: &str,
+        body: Body,
+        content_type: Option<String>,
+    ) -> Result<(), Error> {
+        if key.is_empty() || key.len() > 3000 || key.chars().any(char::is_control) {
+            return Err(Error::InvalidPath);
+        }
         let _guard = self.key_lock.try_lock(key).ok_or(Error::Busy)?;
         let key = key.as_bytes();
         let current = self.get_record(key).await?;
@@ -121,35 +161,25 @@ impl AppState {
             return Err(Error::Forbidden);
         }
         validate_placement(&self.volumes, self.replicas, self.subvolumes)?;
-        let path = key_to_path(key);
-        if key.is_empty()
-            || path.ends_with('/')
-            || path.contains("//")
-            || path.split('/').any(|s| s.len() > 255)
-        {
-            return Err(Error::InvalidPath);
-        }
         let mut record = Record {
+            generation: Some(uuid::Uuid::new_v4()),
             volumes: key_to_volume(key, &self.volumes, self.replicas, self.subvolumes),
             deleted: Deleted::Soft,
-            hash: None,
+            hash: self.checksum.then(|| body.digest().to_hex().to_string()),
             content_type,
         };
-        // Do not lose track of old replicas after a topology change.
-        if current.volumes.iter().any(|v| !record.volumes.contains(v)) {
-            return Err(Error::Forbidden);
+        record.encode()?;
+        if current.deleted == Deleted::Soft {
+            // A previous publication may have reached disk on a volume just
+            // before a crash interrupted its local commit.
+            journal::publish(self, key, Some(&current), &current.volumes).await?;
+            self.remove_bodies(key, &current).await?;
         }
         self.put_record(key, &record).await?;
+        let path = record.path(key);
         for volume in &record.volumes {
-            remote_put(
-                &self.http_client,
-                &format!("http://{volume}{path}"),
-                body.clone(),
-            )
-            .await?;
-        }
-        if self.checksum {
-            record.hash = Some(blake3::hash(&body).to_hex().to_string());
+            body.put(&self.http_client, &format!("http://{volume}{path}"))
+                .await?;
         }
         record.deleted = Deleted::No;
         self.put_record(key, &record).await
@@ -174,11 +204,17 @@ impl AppState {
             return Ok(());
         }
 
-        let path = key_to_path(key);
+        self.remove_bodies(key, &record).await?;
+        journal::publish(self, key, None, &record.volumes).await?;
+        let key = key.to_vec();
+        self.storage(move |db| db.delete(&key)).await
+    }
+
+    async fn remove_bodies(&self, key: &[u8], record: &Record) -> Result<(), Error> {
+        let path = record.path(key);
         for volume in &record.volumes {
             remote_delete(&self.http_client, &format!("http://{volume}{path}")).await?;
         }
-        let key = key.to_vec();
-        self.storage(move |db| db.delete(&key)).await
+        Ok(())
     }
 }

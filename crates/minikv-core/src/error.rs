@@ -1,6 +1,14 @@
 /// Unified error type for minikv.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("local storage error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("integrity check failed: {0}")]
+    Integrity(&'static str),
+    #[error("recovery metadata error: {0}")]
+    Manifest(#[from] serde_json::Error),
     #[error("invalid configuration: {0}")]
     Configuration(String),
     #[error("metadata worker failed: {0}")]

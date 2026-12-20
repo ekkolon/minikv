@@ -1,14 +1,15 @@
-//! Metadata record stored in LevelDB.
+//! Versioned object metadata.
 //!
-//! Each key in the database maps to a `Record`, which encodes the
+//! Each live or hidden key maps to a `Record`, which encodes the
 //! deletion state, content hash, content type, and the list of volume
 //! addresses holding the object. The wire format is byte-exact and must
 //! never change once data is written:
 //!
 //! ```text
-//! [DELETED][HASH<64 hex chars>][TYPE<mime>|]<vol1>,<vol2>,...
+//! [!1:<uuid>:][DELETED][HASH<64 hex chars>][TYPE<mime>|]<vol1>,<vol2>,...
 //! ```
 //!
+//! The optional UUID identifies a body generation. Legacy records omit it.
 //! The `DELETED` prefix indicates a soft-deleted object. `HASH` stores
 //! a BLAKE3-256 checksum of the object. `TYPE` is optional and terminated
 //! by a pipe (`|`), representing the MIME type. The remaining bytes are
@@ -32,7 +33,7 @@ pub enum Deleted {
     /// Key has been soft-deleted (UNLINK). Replicas may still contain the body.
     Soft,
     /// Sentinel: key was never written or has been hard-deleted from DB.
-    /// Never stored in LevelDB. Only returned by `AppState::get_record`
+    /// Never stored in the metadata store. Only returned by `AppState::get_record`
     /// when a key is absent.
     Hard,
 }
@@ -50,6 +51,8 @@ impl fmt::Display for Deleted {
 /// Metadata record for a stored object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
+    /// Unique body generation. Legacy records address the original Base64 path.
+    pub generation: Option<uuid::Uuid>,
     /// Volume server addresses that hold replicas of this object.
     /// Format: `hostname:port` or `hostname:port/svXX` for subvolumes.
     pub volumes: Vec<String>,
@@ -83,6 +86,22 @@ fn valid_volumes(values: &[String]) -> bool {
 }
 
 impl Record {
+    /// Return the immutable replica path, or the original path for a migrated key.
+    pub fn path(&self, key: &[u8]) -> String {
+        match self.generation {
+            Some(id) => {
+                let digest = blake3::hash(key).to_hex();
+                format!(
+                    "/objects/{}/{}/{}-{id}",
+                    &digest[..2],
+                    &digest[2..4],
+                    digest
+                )
+            }
+            None => crate::key_to_path(key),
+        }
+    }
+
     /// The hash field length we expect: BLAKE3-256 = 32 bytes = 64 hex chars.
     pub const HASH_HEX_LEN: usize = 64;
 
@@ -90,6 +109,7 @@ impl Record {
     /// This is never written to the database.
     pub fn not_found() -> Self {
         Record {
+            generation: None,
             volumes: Vec::new(),
             deleted: Deleted::Hard,
             hash: None,
@@ -97,13 +117,24 @@ impl Record {
         }
     }
 
-    /// Decode a raw LevelDB value into a `Record`.
+    /// Decode a raw the metadata store value into a `Record`.
     ///
     /// Returns `Err(Error::RecordDecode)` on malformed input.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut s = std::str::from_utf8(bytes)
             .map_err(|e| Error::RecordDecode(format!("non-UTF-8 record: {e}")))?;
 
+        let generation = if let Some(rest) = s.strip_prefix("!1:") {
+            let (id, rest) = rest
+                .split_once(':')
+                .ok_or_else(|| Error::RecordDecode("missing generation".into()))?;
+            let id = uuid::Uuid::parse_str(id)
+                .map_err(|_| Error::RecordDecode("invalid generation".into()))?;
+            s = rest;
+            Some(id)
+        } else {
+            None
+        };
         let mut deleted = Deleted::No;
         if let Some(rest) = s.strip_prefix("DELETED") {
             deleted = Deleted::Soft;
@@ -161,6 +192,7 @@ impl Record {
         }
 
         Ok(Record {
+            generation,
             volumes,
             deleted,
             hash,
@@ -168,7 +200,7 @@ impl Record {
         })
     }
 
-    /// Encode a `Record` into its raw LevelDB byte representation.
+    /// Encode a `Record` into its raw the metadata store byte representation.
     ///
     /// Returns `Err(Error::HardDeleteEncode)` if `deleted == Hard`.
     /// Such records must never be written to the database.
@@ -177,7 +209,10 @@ impl Record {
             return Err(Error::HardDeleteEncode);
         }
 
-        let mut s = String::new();
+        let mut s = match self.generation {
+            Some(id) => format!("!1:{id}:"),
+            None => String::new(),
+        };
 
         // DELETED prefix
         if self.deleted == Deleted::Soft {
@@ -228,6 +263,7 @@ mod tests {
     #[test]
     fn encode_decode_soft_deleted_multi_volume() {
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into(), "world".into()],
             deleted: Deleted::Soft,
             hash: None,
@@ -241,6 +277,7 @@ mod tests {
     #[test]
     fn encode_decode_not_deleted_multi_volume() {
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into(), "world".into()],
             deleted: Deleted::No,
             hash: None,
@@ -254,6 +291,7 @@ mod tests {
     #[test]
     fn encode_decode_single_volume_no_delete() {
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::No,
             hash: None,
@@ -267,6 +305,7 @@ mod tests {
     #[test]
     fn encode_decode_single_volume_soft_deleted() {
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::Soft,
             hash: None,
@@ -282,6 +321,7 @@ mod tests {
         // 64-char lowercase hex BLAKE3 digest
         let hash = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::Soft,
             hash: Some(hash.to_string()),
@@ -297,6 +337,7 @@ mod tests {
     fn encode_decode_with_blake3_hash_not_deleted() {
         let hash = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::No,
             hash: Some(hash.to_string()),
@@ -332,6 +373,7 @@ mod tests {
     #[test]
     fn encode_decode_with_content_type() {
         let rec = Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::No,
             hash: None,
@@ -346,6 +388,7 @@ mod tests {
     fn encode_decode_with_hash_and_content_type() {
         let hash = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
         let rec = Record {
+            generation: None,
             volumes: vec!["vol1".into(), "vol2".into()],
             deleted: Deleted::No,
             hash: Some(hash.to_string()),
@@ -360,6 +403,7 @@ mod tests {
     #[test]
     fn encode_decode_deleted_with_content_type() {
         let rec = Record {
+            generation: None,
             volumes: vec!["vol1".into()],
             deleted: Deleted::Soft,
             hash: None,
@@ -390,6 +434,7 @@ mod tests {
     #[test]
     fn content_type_none_round_trips_without_type_field() {
         let rec = Record {
+            generation: None,
             volumes: vec!["vol1".into()],
             deleted: Deleted::No,
             hash: None,

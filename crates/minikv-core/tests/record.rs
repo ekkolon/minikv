@@ -24,6 +24,7 @@ fn check(rec: Record, expected: &str) {
 fn soft_deleted_multi_volume() {
     check(
         Record {
+            generation: None,
             volumes: vec!["hello".into(), "world".into()],
             deleted: Deleted::Soft,
             hash: None,
@@ -37,6 +38,7 @@ fn soft_deleted_multi_volume() {
 fn not_deleted_multi_volume() {
     check(
         Record {
+            generation: None,
             volumes: vec!["hello".into(), "world".into()],
             deleted: Deleted::No,
             hash: None,
@@ -50,6 +52,7 @@ fn not_deleted_multi_volume() {
 fn not_deleted_single_volume() {
     check(
         Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::No,
             hash: None,
@@ -63,6 +66,7 @@ fn not_deleted_single_volume() {
 fn soft_deleted_single_volume() {
     check(
         Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::Soft,
             hash: None,
@@ -78,6 +82,7 @@ fn soft_deleted_with_blake3_hash() {
     let hash = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
     check(
         Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::Soft,
             hash: Some(hash.to_string()),
@@ -92,6 +97,7 @@ fn not_deleted_with_blake3_hash() {
     let hash = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
     check(
         Record {
+            generation: None,
             volumes: vec!["hello".into()],
             deleted: Deleted::No,
             hash: Some(hash.to_string()),
@@ -147,6 +153,7 @@ fn decode_non_hex_hash_returns_error() {
 fn round_trip_many_volumes() {
     let volumes: Vec<String> = (0..50).map(|i| format!("vol{i}:808{}", i % 10)).collect();
     let rec = Record {
+        generation: None,
         volumes,
         deleted: Deleted::No,
         hash: None,
@@ -161,6 +168,7 @@ fn round_trip_many_volumes() {
 fn round_trip_all_deleted_states_without_hash() {
     for deleted in [Deleted::No, Deleted::Soft] {
         let rec = Record {
+            generation: None,
             volumes: vec!["vol1:8080".into()],
             deleted,
             hash: None,

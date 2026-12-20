@@ -1,10 +1,11 @@
 //! Storage abstraction layer for metadata persistence.
 //!
-//! All interactions with LevelDB or in-memory stores go through the
+//! All interactions with SQLite or in-memory stores go through the
 //! `MetadataStore` trait. This isolates storage concerns from business logic
 //! and allows swapping backends in tests or future implementations.
 
 pub mod leveldb;
+pub mod sqlite;
 
 use crate::error::Error;
 
@@ -22,6 +23,31 @@ pub type KeyValuePair = (Vec<u8>, Vec<u8>);
 /// Implementors must be `Send + Sync` to allow sharing via `Arc<dyn MetadataStore>`
 /// across async tasks.
 pub trait MetadataStore: Send + Sync {
+    /// Directory for persistent coordinator state. None for ephemeral backends.
+    fn directory(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// Allocate a durable, strictly increasing revision for volume recovery.
+    /// Ephemeral stores without a journal return None.
+    fn reserve_revision(&self) -> Result<Option<i64>, Error> {
+        Ok(None)
+    }
+
+    /// Block normal opens while an offline import is incomplete.
+    fn begin_restore(&self) -> Result<(), Error> {
+        if self.scan_page(b"", b"", 1)?.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::NonEmptyDatabase)
+        }
+    }
+
+    /// Finalize an offline import after advancing the revision floor.
+    fn finish_restore(&self, _revision: i64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Retrieve the value associated with `key`. Returns `None` if the key is absent.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
 

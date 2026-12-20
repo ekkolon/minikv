@@ -2,7 +2,7 @@
 //!
 //! # Subcommands
 //! - `server`              run the HTTP metadata coordinator
-//! - `rebuild`             reconstruct LevelDB from volume server autoindex
+//! - `rebuild`             recover SQLite metadata from volumes
 //! - `rebalance`           move all keys to their ideal volume set
 
 use std::path::PathBuf;
@@ -27,7 +27,22 @@ pub enum Command {
     /// Run the HTTP metadata coordinator server.
     Server(ServerArgs),
 
-    /// Rebuild LevelDB metadata from volume server autoindex listings.
+    /// Import an offline LevelDB backup and replicate its metadata.
+    MigrateLeveldb {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Directory containing an offline LevelDB copy.
+        #[arg(long)]
+        source: PathBuf,
+        /// Independent count of live and hidden records combined.
+        #[arg(long)]
+        expected_keys: usize,
+    },
+
+    /// Salvage pre-journal bodies. This can expose deleted and partial objects.
+    SalvageLegacy(CommonArgs),
+
+    /// Recover metadata from the replicated journal into a fresh directory.
     ///
     /// Use an empty destination. Discard partial output if recovery fails.
     Rebuild(CommonArgs),
@@ -42,7 +57,7 @@ pub enum Command {
 /// Arguments shared by server, rebuild, and rebalance.
 #[derive(Args, Debug, Clone)]
 pub struct CommonArgs {
-    /// Path to the LevelDB database directory.
+    /// Local SQLite metadata and upload directory.
     #[arg(long, env = "MINIKV_DB", required = true)]
     pub db: PathBuf,
 

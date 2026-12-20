@@ -1,15 +1,17 @@
 //! Offline recovery of key placement from nginx JSON directory listings.
 //!
-//! Filenames contain standard Base64, so a slash can introduce another
-//! directory below the two hash directories. Validate the entire path
-//! before adding a replica.
+//! Normal recovery uses only versioned events. Legacy filename salvage is
+//! a separate operation because old bodies contain no visibility metadata.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::Record;
+use crate::journal::{self, Event};
 use crate::volumes::{is_shard, validate_placement};
 use crate::{AppState, Deleted, Error, key_to_path, key_to_volume, remote_get};
+use rusqlite::{Connection, params};
 
 /// A file or directory in an nginx autoindex response.
 #[derive(Debug, Deserialize)]
@@ -46,10 +48,10 @@ async fn recover(state: &AppState, volume: &str, path: &str) -> Result<(), Error
             .position(|target| target == v)
             .unwrap_or(usize::MAX)
     });
-    state.put_record(&bytes, &record).await
+    state.db.put(&bytes, &record.encode()?)
 }
 
-async fn scan_volume(state: &AppState, host: &str) -> Result<(), Error> {
+async fn scan_legacy_volume(state: &AppState, host: &str) -> Result<(), Error> {
     let mut pending = vec![(host.to_owned(), String::from("/"), 0)];
     while let Some((volume, dir, depth)) = pending.pop() {
         let entries = listing(state, format!("http://{volume}{dir}")).await?;
@@ -88,13 +90,206 @@ async fn scan_volume(state: &AppState, host: &str) -> Result<(), Error> {
 ///
 /// Checksums, media types and deletion state are absent from volume listings.
 /// Inspect the recovered keys before serving them.
-pub async fn rebuild_all(state: Arc<AppState>) -> Result<(), Error> {
+pub async fn salvage_legacy(state: Arc<AppState>) -> Result<(), Error> {
     validate_placement(&state.volumes, state.replicas, state.subvolumes)?;
-    if !state.scan_page(b"", b"", 1).await?.is_empty() {
-        return Err(Error::NonEmptyDatabase);
-    }
+    require_unjournaled(&state).await?;
+    state.db.begin_restore()?;
     for host in &state.volumes {
-        scan_volume(&state, host).await?;
+        scan_legacy_volume(&state, host).await?;
+    }
+    checkpoint(&state).await?;
+    state.db.finish_restore(0)
+}
+
+/// Refuse to mix a new revision counter with an existing journal.
+pub async fn require_unjournaled(state: &AppState) -> Result<(), Error> {
+    for host in &state.volumes {
+        let root = listing(state, format!("http://{host}/")).await?;
+        if root.iter().any(|entry| entry.name == "minikv-v1") {
+            return Err(Error::Integrity(
+                "volume already contains a recovery journal, use rebuild",
+            ));
+        }
     }
     Ok(())
+}
+
+/// Export legacy metadata on the volumes before enabling writes.
+pub async fn checkpoint(state: &AppState) -> Result<(), Error> {
+    let mut start = Vec::new();
+    loop {
+        let page = state.scan_page(b"", &start, 128).await?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in page {
+            let record = Record::decode(&value)?;
+            validate_hosts(state, &record)?;
+            journal::publish(state, &key, Some(&record), &record.volumes).await?;
+            start = key;
+            start.push(0);
+        }
+    }
+}
+
+fn validate_hosts(state: &AppState, record: &Record) -> Result<(), Error> {
+    if journal::hosts(&record.volumes)
+        .iter()
+        .any(|v| !state.volumes.contains(v))
+    {
+        return Err(Error::Integrity("recovery requires every recorded volume"));
+    }
+    Ok(())
+}
+
+async fn read_event(state: &AppState, url: &str, path: &str) -> Result<Event, Error> {
+    let mut response = state
+        .http_client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > journal::MAX_EVENT - data.len() {
+            return Err(Error::TooLarge);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if journal::path(&data) != path {
+        return Err(Error::Integrity("recovery record checksum mismatch"));
+    }
+    let event: Event = serde_json::from_slice(&data)?;
+    if event.revision < 1
+        || event.key.is_empty()
+        || event.key.chars().any(char::is_control)
+        || event.hosts.is_empty()
+        || event.hosts.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err(Error::Integrity("invalid recovery record"));
+    }
+    if let Some(value) = &event.value {
+        let record = Record::decode(value.as_bytes())?;
+        if journal::hosts(&record.volumes) != event.hosts {
+            return Err(Error::Integrity("inconsistent recovery locations"));
+        }
+    }
+    Ok(event)
+}
+
+async fn collect(state: &AppState, host: &str, index: &Connection) -> Result<(), Error> {
+    let root = listing(state, format!("http://{host}/")).await?;
+    if !root
+        .iter()
+        .any(|e| e.entry_type == "directory" && e.name == "minikv-v1")
+    {
+        return Ok(());
+    }
+    let mut dirs = vec![(journal::ROOT.to_owned(), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        let entries = listing(state, format!("http://{host}{dir}/")).await?;
+        for entry in entries {
+            let name = &entry.name;
+            if depth < 2
+                && entry.entry_type == "directory"
+                && name.len() == 2
+                && name.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                dirs.push((format!("{dir}/{name}"), depth + 1));
+                continue;
+            }
+            if depth != 2
+                || entry.entry_type != "file"
+                || !name
+                    .strip_suffix(".json")
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(Error::InvalidPath);
+            }
+            let path = format!("{dir}/{name}");
+            let event = read_event(state, &format!("http://{host}{path}"), &path).await?;
+            if !event.hosts.iter().any(|v| v == host) {
+                return Err(Error::Integrity("unexpected journal host"));
+            }
+            // Never let traversal order break ties or count the same replica twice.
+            index.execute(
+                "INSERT INTO copies VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    event.key,
+                    event.revision,
+                    host,
+                    name,
+                    event.value,
+                    event.hosts.len() as i64
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild from immutable journal entries, never by inferring visibility from files.
+///
+/// Require all configured hosts, reject conflicting revisions, and verify every
+/// live replica. Aborted restores leave a persistent marker in the destination.
+pub async fn rebuild_all(state: Arc<AppState>) -> Result<(), Error> {
+    validate_placement(&state.volumes, state.replicas, state.subvolumes)?;
+    state.db.begin_restore()?;
+    // SQLite temporary database keeps a large history off the Rust heap.
+    let index = Connection::open("")?;
+    index.execute_batch(
+        "CREATE TABLE copies(
+        key TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, digest TEXT NOT NULL,
+        value TEXT, expected INTEGER NOT NULL, PRIMARY KEY(key,revision,host)) WITHOUT ROWID;
+        BEGIN;",
+    )?;
+    for host in &state.volumes {
+        collect(&state, host, &index).await?;
+    }
+    index.execute_batch("COMMIT;")?;
+    let highest: Option<i64> =
+        index.query_row("SELECT max(revision) FROM copies", [], |r| r.get(0))?;
+    let highest = highest.ok_or(Error::Integrity("no recovery journal found"))?;
+    let conflicts: bool = index.query_row(
+        "SELECT EXISTS(SELECT 1 FROM copies GROUP BY revision HAVING min(digest)<>max(digest))",
+        [],
+        |r| r.get(0),
+    )?;
+    if conflicts {
+        return Err(Error::Integrity("conflicting recovery revisions"));
+    }
+
+    let mut latest = index.prepare(
+        "SELECT c.key,c.value,count(*),c.expected FROM copies c
+        JOIN (SELECT key,max(revision) revision FROM copies GROUP BY key) last USING(key,revision)
+        GROUP BY c.key",
+    )?;
+    let mut rows = latest.query([])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let Some(value) = row.get::<_, Option<String>>(1)? else {
+            continue;
+        };
+        let record = Record::decode(value.as_bytes())?;
+        validate_hosts(&state, &record)?;
+        if record.deleted == Deleted::No {
+            if row.get::<_, i64>(2)? != row.get::<_, i64>(3)? {
+                return Err(Error::Integrity("incomplete live recovery record"));
+            }
+            let path = record.path(key.as_bytes());
+            for volume in &record.volumes {
+                let url = format!("http://{volume}{path}");
+                let (_, actual) = crate::body::download(&state.http_client, &url, None).await?;
+                if record
+                    .hash
+                    .as_ref()
+                    .is_some_and(|h| !actual.to_hex().eq_ignore_ascii_case(h))
+                {
+                    return Err(Error::Integrity("recovered object checksum mismatch"));
+                }
+            }
+        }
+        state.db.put(key.as_bytes(), value.as_bytes())?;
+    }
+    state.db.finish_restore(highest)
 }

@@ -23,7 +23,7 @@ bytes = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 rand = { workspace = true }
 uuid = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 axum = "0.8"

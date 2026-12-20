@@ -3,7 +3,7 @@
 use clap::Parser;
 use minikv_core::{
     AppState, KeyLock, build_volume_client, rebalance_all, rebuild_all,
-    storage::leveldb::LevelDbStore,
+    storage::{leveldb, sqlite::SqliteStore},
 };
 use minikv_server::{
     Error,
@@ -44,7 +44,12 @@ async fn run(command: Command) -> Result<(), Error> {
         }
         Command::Server(args) => {
             validate_server(&args)?;
-            let mut state = open(args.common)?;
+            let db = SqliteStore::open(&args.common.db)?;
+            let new = db.is_new()?;
+            let mut state = configured(args.common, db)?;
+            if new {
+                minikv_core::rebuild::require_unjournaled(&state).await?;
+            }
             state.vol_rewrite = state
                 .volumes
                 .iter()
@@ -61,6 +66,21 @@ async fn run(command: Command) -> Result<(), Error> {
             axum::serve(listener, build_router(Arc::new(state)))
                 .with_graceful_shutdown(shutdown())
                 .await?;
+        }
+        Command::MigrateLeveldb {
+            common,
+            source,
+            expected_keys,
+        } => {
+            let state = open(common)?;
+            minikv_core::rebuild::require_unjournaled(&state).await?;
+            state.db.begin_restore()?;
+            leveldb::import(&source, state.db.as_ref(), expected_keys)?;
+            minikv_core::rebuild::checkpoint(&state).await?;
+            state.db.finish_restore(0)?;
+        }
+        Command::SalvageLegacy(args) => {
+            minikv_core::rebuild::salvage_legacy(Arc::new(open(args)?)).await?
         }
         Command::Rebuild(args) => rebuild_all(Arc::new(open(args)?)).await?,
         Command::Rebalance(args) => rebalance_all(Arc::new(open(args)?)).await?,
@@ -85,8 +105,13 @@ async fn shutdown() {
 
 fn open(args: CommonArgs) -> Result<AppState, Error> {
     validate_common(&args)?;
+    let db = SqliteStore::open(&args.db)?;
+    configured(args, db)
+}
+
+fn configured(args: CommonArgs, db: SqliteStore) -> Result<AppState, Error> {
     Ok(AppState {
-        db: Arc::new(LevelDbStore::open(&args.db)?),
+        db: Arc::new(db),
         key_lock: KeyLock::new(),
         volumes: args.volumes,
         vol_rewrite: Default::default(),
