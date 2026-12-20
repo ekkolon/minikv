@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64_STANDARD};
 
-/// Convert a raw key into a stable, deterministic storage path for volume servers.
+/// Return the legacy Base64 path. Use [`crate::Record::path`] for current records.
 ///
 /// Algorithm:
 /// 1. Compute BLAKE3-256 hash of `key`.

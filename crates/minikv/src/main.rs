@@ -55,7 +55,7 @@ async fn run(command: Command) -> Result<(), Error> {
             let new = db.is_new()?;
             let mut state = configured(args.common, db)?;
             if new {
-                minikv_core::rebuild::require_unjournaled(&state).await?;
+                minikv_core::rebuild::require_empty_volumes(&state).await?;
             }
             state.vol_rewrite = state
                 .volumes

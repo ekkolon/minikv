@@ -27,7 +27,7 @@ The PUT returns `201`. The GET returns `hello` with its media type and BLAKE3
 digest. Repeating the PUT returns `403` because the key is already live.
 
 The example enables deletion protection. Hide the object first, then remove its
-replicas and metadata.
+replicas and live database entry. The recovery journal retains the tombstone.
 
 ```sh
 curl -i -X UNLINK "$url"
@@ -126,7 +126,7 @@ is limited to 2 MiB. Concurrent writes to the same key can return `409`.
 | `PUT /key` | Store a nonempty body. Returns `201` after all replicas acknowledge it. Supply `Content-Type` to store the media type without parameters |
 | `GET /key`, `HEAD /key` | Probe replicas in random order. Return `404` for a hidden or absent key, subject to fallback, and `503` if no recorded replica responds successfully |
 | `UNLINK /key` | Hide the key and retain its files. Returns `204` |
-| `DELETE /key` | Remove files and metadata. Returns `204`. With protection enabled, a live key returns `403` |
+| `DELETE /key` | Remove the files and record a tombstone. Returns `204`. With protection enabled, a live key returns `403` |
 | `REBALANCE /key` | Reconcile one live key with the configured placement. Returns `204` on success |
 | `GET /prefix?list` | List live keys matching the byte prefix |
 | `GET /prefix?unlinked` | List hidden keys, including interrupted writes |
@@ -180,8 +180,9 @@ Provision the volume servers for the full object size as well.
 
 Stop writes and back up the entire database directory and all volumes together.
 Use a local filesystem with reliable file locking. The server checks SQLite
-on startup and verifies each record when reading it. A storage error fails the
-request. Investigate disk errors before retrying.
+on startup and verifies each record when reading it. A new database requires
+empty volumes. A storage error fails the request. Investigate disk errors
+before retrying.
 
 - **Write visibility.** A write first stores a hidden record, then sends the
   body to each volume and publishes the live record. Failed writes can leave
@@ -213,6 +214,8 @@ count of all live and unlinked keys. The following example assumes 120 records.
 ```
 
 The importer scans a private copy and checks each entry against a point read.
+It downloads the live replicas, checks that their bytes agree and verifies any
+stored digest.
 The legacy reader can skip damaged data. Verify the result against your inventory
 before starting the server with the new directory. Migration writes recovery
 records to the volumes and keeps the original body paths. If migration fails
@@ -221,8 +224,8 @@ Never run old and new servers against the same volumes.
 
 ### Change replica placement
 
-Keep old volumes reachable until migration succeeds. Stop the coordinator and
-run `rebalance` with the existing database and the desired topology. For example,
+Keep old volumes reachable until migration succeeds. Stop all coordinators
+and run `rebalance` with the existing database and the desired topology. For example,
 after adding a second local volume on port 8002, run the following command.
 
 ```sh
@@ -232,13 +235,14 @@ after adding a second local volume on port 8002, run the following command.
 
 Restart the server with those same arguments. Rebalance skips hidden records,
 checks copied data against any stored digest and retains the media type.
+Resolve hidden records on retiring volumes before decommissioning them.
 It uses HEAD for already balanced replicas. A nonzero exit indicates incomplete
 work. Resolve the volume or database error and rerun the command.
 
 ### Recover from lost metadata
 
-Prefer restoring a database backup. If none is available, stop the coordinator
-and scan the nginx JSON directory listings into an **empty, separate directory**.
+Prefer a consistent backup of both metadata and volumes. If the database is
+lost, stop all coordinators and rebuild in an **empty, separate directory**.
 
 ```sh
 ./target/release/minikv rebuild --db ./data/recovered \
@@ -247,10 +251,11 @@ and scan the nginx JSON directory listings into an **empty, separate directory**
 
 Include all volumes that hold recovery records. The highest revision for each
 key determines visibility, placement, digest and media type. Rebuild downloads
-every live replica and checks any recorded digest. It rejects conflicting
-revisions, incomplete live records and damaged journal entries. Discard the
-destination after an error. A write interrupted after publishing its journal
-may appear in a rebuild even if the client received no response.
+every live replica, compares the copies and checks any recorded digest. It
+rejects conflicting revisions, incomplete live records and damaged journal
+entries. Discard the destination after an error. A write interrupted after
+publishing its journal may appear in a rebuild even if the client received
+no response.
 
 Keep consistent backups. Losing every copy of a revision can erase evidence of
 a write or deletion. If only pre-upgrade bodies remain, `salvage-legacy` can
@@ -269,8 +274,8 @@ cargo doc --locked --workspace --no-deps
 
 Run `./scripts/test-compose` against a disposable Compose cluster to exercise
 the frontend, replication, metadata headers, deletion and a 34 MiB upload.
-On a fresh cluster, add `--failover` to kill the active coordinator midway through the upload and
-verify that its peer completes the same session.
+On a fresh cluster, add `--failover` to kill the active coordinator midway
+through the upload and verify that its peer completes the same session.
 
 ## License
 
