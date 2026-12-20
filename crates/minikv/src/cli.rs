@@ -29,7 +29,7 @@ pub enum Command {
 
     /// Rebuild LevelDB metadata from volume server autoindex listings.
     ///
-    /// WARNING: This clears the entire DB before scanning.
+    /// Use an empty destination. Discard partial output if recovery fails.
     Rebuild(CommonArgs),
 
     /// Rebalance all keys to their ideal volume set.
@@ -104,7 +104,7 @@ pub struct ServerArgs {
     pub protect: bool,
 
     /// Compute and store a BLAKE3 checksum for every uploaded object.
-    #[arg(long, env = "MINIKV_CHECKSUM", default_value = "true")]
+    #[arg(long, env = "MINIKV_CHECKSUM", default_value = "true", action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub checksum: bool,
 
     /// Enable X-Accel-Redirect mode for GET/HEAD responses.
@@ -137,44 +137,35 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     }
 }
 
-/// Validate common arguments and panic with a clear message on bad input.
-pub fn validate_common(args: &CommonArgs) {
-    if args.volumes.is_empty() {
-        eprintln!("error: --volumes must contain at least one volume server");
-        std::process::exit(1);
+/// Check the topology and timeouts before opening a database.
+pub fn validate_common(args: &CommonArgs) -> Result<(), minikv_core::Error> {
+    if args.voltimeout.is_zero() {
+        return Err(minikv_core::Error::Configuration(
+            "volume timeout must be positive".into(),
+        ));
     }
-    if args.replicas == 0 {
-        eprintln!("error: --replicas must be ≥ 1");
-        std::process::exit(1);
-    }
-    if args.volumes.len() < args.replicas {
-        eprintln!(
-            "error: need at least as many volumes ({}) as replicas ({})",
-            args.volumes.len(),
-            args.replicas
-        );
-        std::process::exit(1);
-    }
-    if args.subvolumes == 0 {
-        eprintln!("error: --subvolumes must be ≥ 1");
-        std::process::exit(1);
-    }
+    minikv_core::volumes::validate_placement(&args.volumes, args.replicas, args.subvolumes)
 }
 
-/// Validate server-only arguments.
-#[allow(unused)]
-pub fn validate_server(args: &ServerArgs) {
-    validate_common(&args.common);
-    if let Some(ref pv) = args.public_volumes
-        && pv.len() != args.common.volumes.len()
+/// Validate public addresses and prevent arbitrary fallback hosts in internal redirects.
+pub fn validate_server(args: &ServerArgs) -> Result<(), minikv_core::Error> {
+    use minikv_core::{Error, volumes::valid_authority};
+    validate_common(&args.common)?;
+    if let Some(public) = &args.public_volumes
+        && (public.len() != args.common.volumes.len() || !public.iter().all(|v| valid_authority(v)))
     {
-        eprintln!(
-            "error: --public-volumes has {} entries but --volumes has {}; they must match 1:1",
-            pv.len(),
-            args.common.volumes.len()
-        );
-        std::process::exit(1);
+        return Err(Error::Configuration(
+            "supply one public host per volume".into(),
+        ));
     }
+    if let Some(host) = &args.fallback
+        && (args.accel_redirect || !valid_authority(host))
+    {
+        return Err(Error::Configuration(
+            "fallback requires a valid host and 302 mode".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,5 +186,45 @@ mod tests {
     #[test]
     fn parse_duration_invalid() {
         assert!(parse_duration("1h").is_err());
+    }
+}
+
+#[cfg(test)]
+mod validation {
+    use super::*;
+
+    fn server(args: &[&str]) -> ServerArgs {
+        let cli = Cli::try_parse_from(
+            ["minikv", "server", "--db", "unused", "--volumes", "a,b,c"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        let Command::Server(server) = cli.command else {
+            unreachable!()
+        };
+        server
+    }
+
+    #[test]
+    fn checksum_can_be_disabled() {
+        assert!(server(&[]).checksum);
+        assert!(server(&["--checksum"]).checksum);
+        assert!(!server(&["--checksum=false"]).checksum);
+    }
+
+    #[test]
+    fn rejects_invalid_topologies_before_opening_storage() {
+        for arg in [
+            "--public-volumes=a,b",
+            "--subvolumes=257",
+            "--voltimeout=0s",
+            "--fallback=invalid/host",
+        ] {
+            assert!(validate_server(&server(&[arg])).is_err());
+        }
+        let mut config = server(&[]);
+        config.common.volumes = vec!["a".into(), "A:80".into(), "c".into()];
+        assert!(validate_server(&config).is_err());
     }
 }

@@ -5,13 +5,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64_STANDARD};
 /// Algorithm:
 /// 1. Compute BLAKE3-256 hash of `key`.
 /// 2. Use the first two bytes as two hex directory components (fanout = 256²).
-/// 3. Base64-encode the raw key as the filename.
+/// 3. Append the standard Base64 encoding, including any embedded slashes.
 ///
 /// Format: `/%02x/%02x/<base64-key>`
 ///
 /// # Stability
-/// Changing this function after data is stored is a breaking change.\
-/// Stored keys map to different paths if the algorithm is modified, requiring a full rebalance.
+/// Changing this function after data is stored is a breaking change.
+/// Stored keys map to different paths if the algorithm is modified, requiring a data migration.
 #[must_use]
 pub fn key_to_path(key: &[u8]) -> String {
     let hash = blake3::hash(key);

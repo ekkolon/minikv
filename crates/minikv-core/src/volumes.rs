@@ -17,6 +17,61 @@
 
 use crate::hashing::volume_score;
 
+/// Check a bare HTTP authority without allowing credentials, paths or record delimiters.
+pub fn valid_authority(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 255
+        || value.ends_with(':')
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_:[]".contains(&c))
+        || ["HASH", "DELETED", "TYPE"]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+    {
+        return false;
+    }
+    reqwest::Url::parse(&format!("http://{value}/"))
+        .is_ok_and(|url| url.has_host() && url.port() != Some(0))
+}
+
+pub(crate) fn valid_volume(value: &str) -> bool {
+    match value.split_once('/') {
+        Some((host, shard)) => valid_authority(host) && is_shard(shard),
+        None => valid_authority(value),
+    }
+}
+
+pub(crate) fn is_shard(value: &str) -> bool {
+    value
+        .strip_prefix("sv")
+        .is_some_and(|suffix| suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Validate the placement parameters before opening storage or contacting volumes.
+pub fn validate_placement(
+    volumes: &[String],
+    replicas: usize,
+    subvolumes: usize,
+) -> Result<(), crate::Error> {
+    if replicas == 0 || replicas > volumes.len() || !(1..=256).contains(&subvolumes) {
+        return Err(crate::Error::Configuration(
+            "replicas must be between 1 and the volume count, subvolumes between 1 and 256".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for host in volumes {
+        if !valid_authority(host)
+            || !seen.insert(reqwest::Url::parse(&format!("http://{host}/")).ok())
+        {
+            return Err(crate::Error::Configuration(
+                "expected distinct volume hosts with optional ports".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Internal structure to store a volume with its score.
 #[derive(Debug)]
 struct ScoredVolume<'a> {

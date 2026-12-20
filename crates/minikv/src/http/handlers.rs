@@ -1,528 +1,230 @@
-//! HTTP request handlers.
-//!
-//! This module exposes the single entry point for all object routes
-//! (`/*key`) and dispatches based on HTTP method and query parameters.
-//!
-//! The handler coordinates:
-//! - per-key locking for mutating operations,
-//! - metadata reads/writes via `AppState`,
-//! - replica selection and rebalance,
-//! - redirect construction (302 or X-Accel-Redirect),
-//! - multipart upload lifecycle,
-//! - soft and hard deletion.
-//!
-//! ## Method semantics
-//!
-//! GET / HEAD  
-//!     Look up metadata, probe volumes, and redirect to a reachable
-//!     replica. Returns 404 if the key is soft-deleted, hard-deleted,
-//!     or unreachable on all volumes (unless a fallback is configured).
-//!
-//! PUT  
-//!     Writes a new object to the ideal replica set. Overwrites are
-//!     rejected. Also handles multipart part uploads.
-//!
-//! POST ?uploads  
-//!     Initiates a multipart upload and returns an upload ID.
-//!
-//! POST ?uploadId=X  
-//!     Completes a multipart upload by concatenating parts and writing
-//!     the final object to replicas.
-//!
-//! POST ?delete  
-//!     Batch delete under a prefix.
-//!
-//! DELETE  
-//!     Hard delete. If `protect=true`, requires a prior UNLINK.
-//!
-//! UNLINK  
-//!     Soft delete. Metadata remains but the key is treated as absent.
-//!
-//! REBALANCE  
-//!     Moves the object to its ideal replica set if needed.
-//!
-//! GET ?list / ?unlinked  
-//!     Query endpoints for active and soft-deleted keys.
-//!
-//! ## Concurrency model
-//!
-//! Mutating operations acquire a per-key lock using `KeyLock`.
-//! Multipart part uploads are locked per `(key, partNumber)`.
-//!
-//! ## Redirect modes
-//!
-//! - In 302 mode, clients are redirected directly to a volume server.
-//! - In X-Accel-Redirect mode, nginx performs an internal redirect and
-//!   serves the object while preserving coordinator-provided headers.
+//! Dispatch only recognized method and query combinations.
 
-use crate::http::query::handle_query;
-use crate::http::s3::{CompleteMultipartUpload, Delete};
-
-use axum::body::Body;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use super::{
+    multipart::Uploads,
+    query::{Params, list},
+    s3::Delete,
+    status,
+};
+use axum::{
+    Extension,
+    body::Body,
+    extract::{Path, RawQuery, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use bytes::Bytes;
-use minikv_core::hashing::key_to_path;
-use minikv_core::rebalance::rebalance_key;
-use minikv_core::record::Deleted;
-use minikv_core::replication::remote_head;
-use minikv_core::state::AppState;
-use minikv_core::volumes::key_to_volume;
+use minikv_core::{
+    AppState, Deleted, key_to_path, key_to_volume, rebalance_key, record::valid_content_type,
+    remote_head,
+};
 use rand::seq::SliceRandom;
 use std::sync::Arc;
-use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
-/// Top-level axum handler for all routes (`/*key`).
-///
-/// Non-standard methods (UNLINK, REBALANCE) are routed via `axum::routing::any`
-/// and dispatched here by inspecting `req.method()`.
-#[instrument(skip(state, headers, body), fields(method = %method, key = %key))]
-pub async fn handle(
-    method: Method,
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+
+pub(super) async fn handle(
     State(state): State<Arc<AppState>>,
+    Extension(uploads): Extension<Uploads>,
     Path(key): Path<String>,
-    RawQuery(raw_query): RawQuery,
+    RawQuery(query): RawQuery,
+    method: Method,
     headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let key_bytes = key.as_bytes();
-    let raw_query = raw_query.unwrap_or_default();
-
-    info!(method = %method, key, "request");
-
-    // GET with a non-empty query string → list/query handler.
-    if method == Method::GET && !raw_query.is_empty() {
-        return handle_query(state, key_bytes, &raw_query).await;
+    body: Body,
+) -> Result<Response, StatusCode> {
+    if key.chars().any(char::is_control) || key.len() > 3000 {
+        return Err(BAD);
     }
-
-    // Build the per-operation lock key.  For multipart part uploads
-    // (PUT ?partNumber=N) we lock key+partNumber so concurrent part
-    // uploads don't collide.
-    let lock_key = if method == Method::PUT || method == Method::POST {
-        let part_number = extract_query_param(&raw_query, "partNumber");
-        if let Some(pn) = part_number {
-            format!("{key}?partNumber={pn}")
-        } else {
-            key.clone()
-        }
-    } else {
-        key.clone()
+    let params = Params::parse(query.as_deref().unwrap_or_default())?;
+    let id = || {
+        params
+            .get("uploadId")
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .ok_or(BAD)
     };
-
-    // Acquire per-key write lock for mutating methods.
-    let needs_lock = method == Method::PUT
-        || method == Method::POST
-        || method == Method::DELETE
-        || method.as_str() == "UNLINK"
-        || method.as_str() == "REBALANCE";
-
-    let _guard = if needs_lock {
-        match state.key_lock.try_lock(&lock_key) {
-            Some(g) => Some(g),
-            None => {
-                debug!(key, "key locked by concurrent operation");
-                return StatusCode::CONFLICT.into_response();
+    let body = if matches!(method, Method::PUT | Method::POST) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            axum::body::to_bytes(body, 2 * 1024 * 1024),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| {
+            use std::error::Error;
+            if error
+                .source()
+                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>())
+            {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                BAD
             }
-        }
+        })?
     } else {
-        None
+        Bytes::new()
     };
-
-    match method.as_str() {
-        "GET" | "HEAD" => handle_get_head(&state, key_bytes, &method).await,
-        "PUT" => handle_put(&state, key_bytes, &raw_query, headers, body).await,
-        "POST" => handle_post(&state, key_bytes, &raw_query, headers, body).await,
-        "DELETE" => {
-            let status = state.delete(key_bytes, false).await;
-            StatusCode::from_u16(status)
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-                .into_response()
+    let code = match method.as_str() {
+        "GET" if !params.is_empty() => return list(&state, &key, &params).await,
+        "GET" | "HEAD" if params.is_empty() => return read(&state, &key).await,
+        "PUT" if body.is_empty() => return Err(StatusCode::LENGTH_REQUIRED),
+        "PUT" if params.is_empty() => {
+            state
+                .write_to_replicas(&key, body, content_type(&headers)?)
+                .await
+                .map_err(status)?;
+            StatusCode::CREATED
         }
-        "UNLINK" => {
-            let status = state.delete(key_bytes, true).await;
-            StatusCode::from_u16(status)
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-                .into_response()
+        "PUT" if params.len() == 2 && params.contains_key("partNumber") => {
+            let number = params["partNumber"].parse().map_err(|_| BAD)?;
+            uploads.put(&key, id()?, number, body).await?;
+            StatusCode::OK
         }
-        "REBALANCE" => handle_rebalance(&state, key_bytes).await,
-        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-    }
+        "POST" if params.flag("uploads") => {
+            if state
+                .get_record(key.as_bytes())
+                .await
+                .map_err(status)?
+                .deleted
+                == Deleted::No
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            return uploads.initiate(key, content_type(&headers)?).await;
+        }
+        "POST" if params.flag("delete") => {
+            let delete =
+                Delete::parse(std::str::from_utf8(&body).map_err(|_| BAD)?).map_err(|_| BAD)?;
+            if !(1..=1000).contains(&delete.objects.len())
+                || delete.objects.iter().any(|o| {
+                    o.key.is_empty()
+                        || o.key.chars().any(char::is_control)
+                        || key.len() + 1 + o.key.len() > 3000
+                })
+            {
+                return Err(BAD);
+            }
+            for object in delete.objects {
+                state
+                    .delete(&format!("{key}/{}", object.key), false)
+                    .await
+                    .map_err(status)?;
+            }
+            StatusCode::NO_CONTENT
+        }
+        "POST" if params.len() == 1 => return uploads.complete(&state, &key, id()?, &body).await,
+        "DELETE" if params.len() == 1 => {
+            uploads.abort(&key, id()?).await?;
+            StatusCode::NO_CONTENT
+        }
+        "DELETE" | "UNLINK" if params.is_empty() => {
+            state
+                .delete(&key, method == "UNLINK")
+                .await
+                .map_err(status)?;
+            StatusCode::NO_CONTENT
+        }
+        "REBALANCE" if params.is_empty() => {
+            rebalance_key(&state, &key).await.map_err(status)?;
+            StatusCode::NO_CONTENT
+        }
+        "POST" | "PUT" | "DELETE" | "HEAD" | "UNLINK" | "REBALANCE" => return Err(BAD),
+        _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
+    };
+    Ok(code.into_response())
 }
 
-/// Handle GET and HEAD. Return 302 redirect to the object on a volume server.
-async fn handle_get_head(state: &AppState, key: &[u8], _method: &Method) -> Response {
-    let rec = state.get_record(key).await;
-    let kp = key_to_path(key);
-
-    // Build response with optional hash header.
-    let mut resp_builder = Response::builder();
-    if let Some(ref hash) = rec.hash {
-        resp_builder = resp_builder.header("Content-Blake3", hash);
+fn content_type(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return Ok(None);
+    };
+    let value = value.to_str().map_err(|_| BAD)?;
+    let media = value.split(';').next().unwrap_or_default().trim();
+    if !valid_content_type(media) {
+        return Err(BAD);
     }
+    Ok(Some(media.to_owned()))
+}
 
-    let remote: String;
-
-    if rec.deleted == Deleted::Soft || rec.deleted == Deleted::Hard {
-        // Key doesn't exist; check fallback.
-        if let Some(ref fb) = state.fallback {
-            remote = format!("http://{fb}{}", String::from_utf8_lossy(key));
-        } else {
-            return (
-                StatusCode::NOT_FOUND,
-                [(axum::http::header::CONTENT_LENGTH, "0")],
-            )
-                .into_response();
+async fn read(state: &AppState, key: &str) -> Result<Response, StatusCode> {
+    let mut record = state.get_record(key.as_bytes()).await.map_err(status)?;
+    let mut response = Response::builder().header(header::CONTENT_LENGTH, "0");
+    if record.deleted != Deleted::No {
+        let host = state
+            .fallback
+            .as_ref()
+            .filter(|_| record.deleted == Deleted::Hard && !state.accel_redirect)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let mut url = url::Url::parse(&format!("http://{host}/"))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if key.split('/').any(|s| matches!(s, "." | "..")) {
+            return Err(BAD);
         }
-    } else {
-        // Key exists. Check which volumes report it as present.
-        let kvolumes = key_to_volume(key, &state.volumes, state.replicas, state.subvolumes);
-        let balance = if minikv_core::volumes::needs_rebalance(&rec.volumes, &kvolumes) {
-            "unbalanced"
-        } else {
-            "balanced"
-        };
-
-        resp_builder = resp_builder
-            .header("Key-Balance", balance)
-            .header("Key-Volumes", rec.volumes.join(","));
-
-        // Probe volumes in random order; use the first responsive one.
-        let mut shuffled = rec.volumes.clone();
-        shuffled.shuffle(&mut rand::rng());
-
-        let mut found_remote: Option<String> = None;
-        for vol in &shuffled {
-            let candidate = format!("http://{vol}{kp}");
-            match remote_head(&state.http_client, &candidate, state.vol_timeout).await {
-                Ok(true) => {
-                    found_remote = Some(candidate);
-                    break;
-                }
-                Ok(false) => {}
-                Err(e) => warn!(?e, vol, "HEAD probe error"),
-            }
-        }
-
-        match found_remote {
-            Some(r) => remote = r,
-            None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    [(axum::http::header::CONTENT_LENGTH, "0")],
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Content-Type header strategy for X-Accel-Redirect mode:
-    //
-    // When nginx processes X-Accel-Redirect it makes an internal subrequest
-    // to /accel/... and the client response comes from THAT subrequest (the
-    // volume server), NOT from this coordinator response. Headers set here
-    // are discarded by nginx unless we use the variable persistence trick:
-    //
-    //   1. We set X-Content-Type on the coordinator response.
-    //   2. nginx captures it as $upstream_http_x_content_type. This variable
-    //      persists across the internal redirect (same ngx_http_request_t).
-    //   3. The internal /accel/ location uses:
-    //        proxy_hide_header Content-Type;
-    //        add_header Content-Type $upstream_http_x_content_type always;
-    //      overriding the volume server's application/octet-stream with the
-    //      coordinator's stored MIME type.
-    //
-    // In plain 302 mode, Content-Type on the coordinator response is
-    // irrelevant (client follows the redirect to nginx directly), but
-    // we emit it anyway for HEAD requests that inspect coordinator headers.
-    // ------------------------------------------------------------------
-    if let Some(ref ct) = rec.content_type {
-        resp_builder = resp_builder
-            .header(axum::http::header::CONTENT_TYPE, ct.as_str())
-            // X-Content-Type persists as $upstream_http_x_content_type
-            // across nginx's internal redirect. See nginx-frontend.conf.
-            .header("X-Content-Type", ct.as_str());
-    }
-
-    let public_remote = rewrite_location(&remote, &state.vol_rewrite);
-
-    if state.accel_redirect {
-        let accel_path = build_accel_path(&remote);
-        resp_builder
-            .status(StatusCode::OK)
-            .header("X-Accel-Redirect", accel_path)
-            .header(axum::http::header::CONTENT_LENGTH, "0")
-            .body(Body::empty())
-            .unwrap()
-            .into_response()
-    } else {
-        resp_builder
+        url.path_segments_mut()
+            .map_err(|_| BAD)?
+            .pop_if_empty()
+            .extend(key.split('/'));
+        return response
             .status(StatusCode::FOUND)
-            .header(axum::http::header::LOCATION, &public_remote)
-            .header(axum::http::header::CONTENT_LENGTH, "0")
+            .header(header::LOCATION, url.as_str())
             .body(Body::empty())
-            .unwrap()
-            .into_response()
+            .map_err(|_| BAD);
     }
-}
-
-/// Handle PUT. Write a new object or a multipart part.
-async fn handle_put(
-    state: &AppState,
-    key: &[u8],
-    raw_query: &str,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if body.is_empty() {
-        return StatusCode::LENGTH_REQUIRED.into_response(); // 411
+    let ideal = key_to_volume(
+        key.as_bytes(),
+        &state.volumes,
+        state.replicas,
+        state.subvolumes,
+    );
+    response = response
+        .header(
+            "Key-Balance",
+            if record.volumes == ideal {
+                "balanced"
+            } else {
+                "unbalanced"
+            },
+        )
+        .header("Key-Volumes", record.volumes.join(","));
+    if let Some(hash) = record.hash {
+        response = response.header("Content-Blake3", hash);
     }
-
-    let rec = state.get_record(key).await;
-    if rec.deleted == Deleted::No {
-        return StatusCode::FORBIDDEN.into_response(); // 403, no overwrites with PUT
-    }
-
-    // Multipart part upload?
-    if let (Some(pn_str), Some(upload_id)) = (
-        extract_query_param(raw_query, "partNumber"),
-        extract_query_param(raw_query, "uploadId"),
-    ) {
-        if !state.upload_ids.contains_key(&upload_id) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-
-        let part_num: u32 = match pn_str.parse() {
-            Ok(n) => n,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-        };
-
-        return handle_put_part(upload_id, part_num, body).await;
+    if let Some(media) = record.content_type {
+        response = response
+            .header(header::CONTENT_TYPE, &media)
+            .header("X-Content-Type", media);
     }
 
-    // Extract and store Content-Type from the PUT request headers.
-    // Stripped of parameters: "image/jpeg; charset=utf-8" -> "image/jpeg".
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string());
-
-    // Normal PUT.
-    let status = state.write_to_replicas(key, body, content_type).await;
-    StatusCode::from_u16(status)
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-        .into_response()
-}
-
-/// Write a multipart part to a temp file.
-async fn handle_put_part(upload_id: String, part_num: u32, body: Bytes) -> Response {
-    let path = std::env::temp_dir().join(format!("{upload_id}-{part_num}"));
-    match tokio::fs::write(&path, &body).await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => {
-            warn!(?e, ?path, "failed to write part file");
-            StatusCode::FORBIDDEN.into_response()
-        }
-    }
-}
-
-/// Handle POST. Multipart initiation/completion or batch delete.
-async fn handle_post(
-    state: &AppState,
-    key: &[u8],
-    raw_query: &str,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let rec = state.get_record(key).await;
-    if rec.deleted == Deleted::No {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    // ?uploads => initiate multipart upload.
-    if raw_query == "uploads" {
-        let upload_id = Uuid::new_v4().to_string();
-        state.upload_ids.insert(upload_id.clone(), ());
-        let xml = format!(
-            "<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
-        );
-        return (StatusCode::OK, xml).into_response();
-    }
-
-    // ?delete => batch delete.
-    if raw_query == "delete" {
-        return handle_batch_delete(state, key, body).await;
-    }
-
-    // ?uploadId=X => complete multipart upload.
-    if let Some(upload_id) = extract_query_param(raw_query, "uploadId") {
-        return handle_complete_multipart(state, key, upload_id, headers, body).await;
-    }
-
-    StatusCode::BAD_REQUEST.into_response()
-}
-
-/// POST ?delete => batch-delete multiple keys.
-async fn handle_batch_delete(state: &AppState, prefix: &[u8], body: Bytes) -> Response {
-    let xml = match std::str::from_utf8(&body) {
-        Ok(s) => s,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-
-    let del = match Delete::parse(xml) {
-        Ok(d) => d,
-        Err(e) => {
-            warn!(?e, "batch delete XML parse error");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    let prefix_str = String::from_utf8_lossy(prefix);
-    for subkey in del.keys() {
-        let full_key = format!("{prefix_str}/{subkey}");
-        let status = state.delete(full_key.as_bytes(), false).await;
-        if status != 204 {
-            return StatusCode::from_u16(status)
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-                .into_response();
-        }
-    }
-
-    StatusCode::NO_CONTENT.into_response()
-}
-
-/// POST ?uploadId=X => complete a multipart upload.
-async fn handle_complete_multipart(
-    state: &AppState,
-    key: &[u8],
-    upload_id: String,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !state.upload_ids.contains_key(&upload_id) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    state.upload_ids.remove(&upload_id);
-
-    let xml = match std::str::from_utf8(&body) {
-        Ok(s) => s,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-
-    let cmu = match CompleteMultipartUpload::parse(xml) {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(?e, "complete multipart XML parse error");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    // Read and concatenate part files.
-    let mut combined: Vec<u8> = Vec::new();
-    let tmp = std::env::temp_dir();
-
-    for part_num in cmu.part_numbers() {
-        let path = tmp.join(format!("{upload_id}-{part_num}"));
-        match tokio::fs::read(&path).await {
-            Ok(data) => {
-                combined.extend_from_slice(&data);
-                // Clean up temp file immediately after reading.
-                let _ = tokio::fs::remove_file(&path).await;
-            }
-            Err(e) => {
-                warn!(?e, ?path, "multipart: missing part file");
-                return StatusCode::FORBIDDEN.into_response();
-            }
-        }
-    }
-
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        // Strip parameters (e.g. "text/html; charset=utf-8" -> "text/html")
-        // so we store a clean canonical MIME type.
-        .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string());
-
-    let status = state
-        .write_to_replicas(key, Bytes::from(combined), content_type)
-        .await;
-    let xml_resp = "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>";
-    (
-        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        xml_resp,
-    )
-        .into_response()
-}
-
-/// Handle REBALANCE => move a key to its ideal volumes.
-async fn handle_rebalance(state: &AppState, key: &[u8]) -> Response {
-    let rec = state.get_record(key).await;
-    if rec.deleted != Deleted::No {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
-    let kvolumes = key_to_volume(key, &state.volumes, state.replicas, state.subvolumes);
-
-    match rebalance_key(state, key, &rec.volumes, &kvolumes).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(), // 204
-        Ok(false) => StatusCode::BAD_REQUEST.into_response(), // 400
-        Err(e) => {
-            warn!(?e, "REBALANCE error");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
-/// Build the X-Accel-Redirect internal path from a full volume URL.
-///
-/// `http://volume1:8080/sv09/a2/38/abc=` → `/accel/volume1:8080/sv09/a2/38/abc=`
-fn build_accel_path(url: &str) -> String {
-    match url.strip_prefix("http://") {
-        Some(rest) => format!("/accel/{rest}"),
-        None => format!("/accel/{url}"),
-    }
-}
-
-/// Rewrite an internal volume URL to its public-facing equivalent.
-///
-/// Used in 302 redirect mode. In X-Accel-Redirect mode this is a no-op
-/// since the client never sees the volume URL.
-fn rewrite_location(url: &str, vol_rewrite: &std::collections::HashMap<String, String>) -> String {
-    if vol_rewrite.is_empty() {
-        return url.to_string();
-    }
-    let without_scheme = match url.strip_prefix("http://") {
-        Some(s) => s,
-        None => return url.to_string(),
-    };
-    match without_scheme.split_once('/') {
-        Some((host_port, path)) => {
-            let public = vol_rewrite
-                .get(host_port)
-                .map(|s| s.as_str())
-                .unwrap_or(host_port);
-            format!("http://{public}/{path}")
-        }
-        None => {
-            let public = vol_rewrite
-                .get(without_scheme)
-                .map(|s| s.as_str())
-                .unwrap_or(without_scheme);
-            format!("http://{public}")
-        }
-    }
-}
-
-/// Extract a named parameter from a raw query string.
-fn extract_query_param(raw: &str, name: &str) -> Option<String> {
-    for part in raw.split('&') {
-        if let Some((k, v)) = part.split_once('=')
-            && k == name
+    record.volumes.shuffle(&mut rand::rng());
+    let path = key_to_path(key.as_bytes());
+    for volume in record.volumes {
+        let target = format!("{volume}{path}");
+        if !remote_head(
+            &state.http_client,
+            &format!("http://{target}"),
+            state.vol_timeout,
+        )
+        .await
+        .unwrap_or(false)
         {
-            return Some(v.to_string());
+            continue;
         }
+        let response = if state.accel_redirect {
+            response
+                .status(StatusCode::OK)
+                .header("X-Accel-Redirect", format!("/accel/{target}"))
+        } else {
+            let (host, rest) = target
+                .split_once('/')
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let public = state.vol_rewrite.get(host).map_or(host, String::as_str);
+            response
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, format!("http://{public}/{rest}"))
+        };
+        return response
+            .body(Body::empty())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     }
-    None
+    Err(StatusCode::SERVICE_UNAVAILABLE)
 }

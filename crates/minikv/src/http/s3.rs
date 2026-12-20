@@ -1,14 +1,49 @@
-//! S3-compatible XML request body parsing.
+//! S3-style XML request body parsing.
 //!
 //! Handles two S3 API shapes:
 //! - `CompleteMultipartUpload`     finalize a multipart upload.
 //! - `Delete`                      batch-delete multiple objects.
 //!
-//! Uses `quick-xml` with serde for zero-copy XML deserialization.
+//! Uses `quick-xml` with serde for XML deserialization.
 
 use serde::Deserialize;
 
 use crate::error::Error;
+
+// Serde struct names alone do not enforce an XML root or reject trailing documents.
+fn check_document(xml: &str, root: &str) -> Result<(), Error> {
+    use quick_xml::{Reader, events::Event};
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut seen = false;
+    let invalid = || Error::XmlParse("invalid document structure".into());
+    loop {
+        let event = reader.read_event().map_err(|_| invalid())?;
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                if depth == 0 {
+                    if seen || tag.name().as_ref() != root {
+                        return Err(invalid());
+                    }
+                    seen = true;
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+                if depth > 4 {
+                    return Err(invalid());
+                }
+            }
+            Event::End(_) => depth = depth.checked_sub(1).ok_or_else(invalid)?,
+            Event::Eof if seen && depth == 0 => return Ok(()),
+            Event::Decl(_) if !seen => {}
+            Event::Comment(_) => {}
+            Event::Text(text) if depth > 0 || text.trim().is_empty() => {}
+            Event::CData(_) | Event::GeneralRef(_) if depth > 0 => {}
+            _ => return Err(invalid()),
+        }
+    }
+}
 
 // ── CompleteMultipartUpload ────────────────────────────────────────────────
 
@@ -36,6 +71,7 @@ pub struct CompleteMultipartUpload {
 
 impl CompleteMultipartUpload {
     pub fn parse(xml: &str) -> Result<Self, Error> {
+        check_document(xml, "CompleteMultipartUpload")?;
         quick_xml::de::from_str(xml)
             .map_err(|e| Error::XmlParse(format!("CompleteMultipartUpload: {e}")))
     }
@@ -72,6 +108,7 @@ pub struct Delete {
 
 impl Delete {
     pub fn parse(xml: &str) -> Result<Self, Error> {
+        check_document(xml, "Delete")?;
         quick_xml::de::from_str(xml).map_err(|e| Error::XmlParse(format!("Delete: {e}")))
     }
 

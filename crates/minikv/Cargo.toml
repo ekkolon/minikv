@@ -18,19 +18,21 @@ path = "src/lib.rs"
 [dependencies]
 minikv-core = { workspace = true }
 tracing = { workspace = true }
-dashmap = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "fs", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 axum = "0.8"
 quick-xml = { version = "0.42", features = ["serialize"] }
+http-body-util = "0.1"
+form_urlencoded = "1"
+url = "2"
 
 [dev-dependencies]
+serde_json.workspace = true
 tower = { version = "0.5", features = ["util"] }
 wiremock.workspace = true

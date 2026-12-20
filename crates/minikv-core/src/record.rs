@@ -29,7 +29,7 @@ use crate::error::Error;
 pub enum Deleted {
     /// Key exists and is accessible.
     No,
-    /// Key has been soft-deleted (UNLINK). Still in DB, not on volumes.
+    /// Key has been soft-deleted (UNLINK). Replicas may still contain the body.
     Soft,
     /// Sentinel: key was never written or has been hard-deleted from DB.
     /// Never stored in LevelDB. Only returned by `AppState::get_record`
@@ -70,6 +70,18 @@ pub struct Record {
     pub content_type: Option<String>,
 }
 
+/// Only store printable media types that round-trip through the record delimiter.
+pub fn valid_content_type(value: &str) -> bool {
+    value.len() <= 255
+        && !value.contains('|')
+        && value.parse::<mime::Mime>().is_ok()
+        && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn valid_volumes(values: &[String]) -> bool {
+    !values.is_empty() && values.iter().all(|v| crate::volumes::valid_volume(v))
+}
+
 impl Record {
     /// The hash field length we expect: BLAKE3-256 = 32 bytes = 64 hex chars.
     pub const HASH_HEX_LEN: usize = 64;
@@ -107,8 +119,10 @@ impl Record {
                     Self::HASH_HEX_LEN
                 )));
             }
-            let (hex_part, remainder) = rest.split_at(Self::HASH_HEX_LEN);
-            // Validate it really is lowercase hex.
+            let (hex_part, remainder) = rest
+                .split_at_checked(Self::HASH_HEX_LEN)
+                .ok_or_else(|| Error::RecordDecode("invalid hash boundary".into()))?;
+            // Accept both cases for existing digests.
             if !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(Error::RecordDecode(format!(
                     "HASH field contains non-hex characters: {hex_part:?}"
@@ -126,8 +140,8 @@ impl Record {
             match rest.find('|') {
                 Some(pipe_pos) => {
                     let mime = &rest[..pipe_pos];
-                    if mime.is_empty() {
-                        return Err(Error::RecordDecode("TYPE field is empty".to_string()));
+                    if !valid_content_type(mime) {
+                        return Err(Error::RecordDecode("invalid TYPE field".to_string()));
                     }
                     content_type = Some(mime.to_string());
                     s = &rest[pipe_pos + 1..];
@@ -142,10 +156,8 @@ impl Record {
 
         // Remaining bytes are comma-separated volume addresses.
         let volumes: Vec<String> = s.split(',').map(str::to_string).collect();
-        if volumes.is_empty() || (volumes.len() == 1 && volumes[0].is_empty()) {
-            return Err(Error::RecordDecode(
-                "record has no volume entries".to_string(),
-            ));
+        if !valid_volumes(&volumes) {
+            return Err(Error::RecordDecode("invalid volume list".to_string()));
         }
 
         Ok(Record {
@@ -184,7 +196,7 @@ impl Record {
 
         // TYPE prefix
         if let Some(ref ct) = self.content_type {
-            if ct.is_empty() || ct.contains('|') {
+            if !valid_content_type(ct) {
                 return Err(Error::RecordDecode("invalid content type".into()));
             }
             s.push_str("TYPE");
@@ -193,8 +205,8 @@ impl Record {
         }
 
         // 4. Volumes (required)
-        if self.volumes.is_empty() {
-            return Err(Error::RecordDecode("record has no volume entries".into()));
+        if !valid_volumes(&self.volumes) {
+            return Err(Error::RecordDecode("invalid volume list".into()));
         }
 
         s.push_str(&self.volumes.join(","));

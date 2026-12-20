@@ -7,7 +7,6 @@
 //!
 //! An in-memory `MemStore` is used as the metadata backend.
 
-use dashmap::DashMap;
 use minikv_core::Error;
 use minikv_core::KeyValuePair;
 use minikv_core::MetadataStore;
@@ -74,7 +73,6 @@ fn make_state(volumes: Vec<String>) -> Arc<AppState> {
     Arc::new(AppState {
         db: Arc::new(MemStore::default()),
         key_lock: KeyLock::new(),
-        upload_ids: DashMap::new(),
         volumes,
         vol_rewrite: HashMap::new(),
         fallback: None,
@@ -84,7 +82,7 @@ fn make_state(volumes: Vec<String>) -> Arc<AppState> {
         checksum: false,
         accel_redirect: false,
         vol_timeout: Duration::from_secs(5),
-        http_client: build_volume_client(),
+        http_client: build_volume_client().unwrap(),
     })
 }
 
@@ -120,10 +118,6 @@ fn needs_rebalance_different_lengths_true() {
 // ── rebalance_key integration tests with mock HTTP ────────────────────────
 
 /// Returns the key2path for "testkey". We use this to build mock URL paths.
-fn test_key_path() -> String {
-    minikv_core::hashing::key_to_path(b"testkey")
-}
-
 #[tokio::test]
 async fn rebalance_key_already_ideal_is_noop() {
     let server_a = MockServer::start().await;
@@ -131,8 +125,6 @@ async fn rebalance_key_already_ideal_is_noop() {
 
     let host_a = server_a.uri().strip_prefix("http://").unwrap().to_string();
     let host_b = server_b.uri().strip_prefix("http://").unwrap().to_string();
-
-    let _kp = test_key_path();
 
     // Both volumes respond 200 to HEAD.
     Mock::given(method("HEAD"))
@@ -145,15 +137,18 @@ async fn rebalance_key_already_ideal_is_noop() {
         .await;
 
     let state = make_state(vec![host_a.clone(), host_b.clone()]);
-    let current = vec![host_a.clone(), host_b.clone()];
-    let ideal = vec![host_a.clone(), host_b.clone()];
 
-    let result = rebalance_key(&state, b"testkey", &current, &ideal).await;
-    assert!(result.unwrap());
+    // Seed in placement order so this path needs only HEAD probes.
+    let ideal = minikv_core::key_to_volume(b"testkey", &state.volumes, 2, 1);
+    state
+        .db
+        .put(b"testkey", ideal.join(",").as_bytes())
+        .unwrap();
+    rebalance_key(&state, "testkey").await.unwrap();
 }
 
 #[tokio::test]
-async fn rebalance_key_missing_from_all_volumes_returns_false() {
+async fn rebalance_key_missing_from_all_volumes_reports_unavailable() {
     let server = MockServer::start().await;
 
     Mock::given(method("HEAD"))
@@ -164,22 +159,17 @@ async fn rebalance_key_missing_from_all_volumes_returns_false() {
     let host = server.uri().strip_prefix("http://").unwrap().to_string();
     let state = make_state(vec![host.clone()]);
 
-    let result = rebalance_key(
-        &state,
-        b"testkey",
-        std::slice::from_ref(&host),
-        std::slice::from_ref(&host),
-    )
-    .await;
-    assert!(!result.unwrap());
+    state.db.put(b"testkey", host.as_bytes()).unwrap();
+    assert!(matches!(
+        rebalance_key(&state, "testkey").await,
+        Err(Error::Unavailable)
+    ));
 }
 
 #[tokio::test]
 async fn rebalance_key_moves_to_new_volume() {
     let server_old = MockServer::start().await;
     let server_new = MockServer::start().await;
-
-    let _kp = test_key_path();
 
     // Old volume: responds 200 to HEAD and serves content.
     Mock::given(method("HEAD"))
@@ -212,18 +202,126 @@ async fn rebalance_key_moves_to_new_volume() {
         .unwrap()
         .to_string();
 
-    let state = make_state(vec![host_old.clone(), host_new.clone()]);
+    let state = make_state(vec![host_new.clone()]);
+    let hash = blake3::hash(b"hello").to_hex();
+    state
+        .db
+        .put(
+            b"testkey",
+            format!("HASH{hash}TYPEtext/plain|{host_old}").as_bytes(),
+        )
+        .unwrap();
+    rebalance_key(&state, "testkey").await.unwrap();
+    let record = state.get_record(b"testkey").await.unwrap();
+    assert_eq!(record.volumes, [host_new]);
+    assert_eq!(record.hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(record.content_type.as_deref(), Some("text/plain"));
+}
 
-    // Write the record in DB as currently on old volume.
-    state.db.put(b"testkey", b"hello,world").unwrap();
+#[tokio::test]
+async fn maintenance_never_revives_a_tombstone() {
+    let state = make_state(vec!["offline:8080".into()]);
+    let value = b"DELETEDTYPEimage/png|offline:8080";
+    state.db.put(b"hidden", value).unwrap();
+    minikv_core::rebalance_all(state.clone()).await.unwrap();
+    assert!(matches!(
+        minikv_core::rebuild_all(state.clone()).await,
+        Err(Error::NonEmptyDatabase)
+    ));
+    assert_eq!(state.db.get(b"hidden").unwrap().unwrap(), value);
+}
 
-    let result = rebalance_key(
-        &state,
-        b"testkey",
-        std::slice::from_ref(&host_old),
-        std::slice::from_ref(&host_new),
-    )
-    .await;
+#[tokio::test]
+async fn corrupt_source_cannot_replace_the_last_copy() {
+    let old = MockServer::start().await;
+    let new = MockServer::start().await;
+    for verb in ["HEAD", "GET"] {
+        Mock::given(method(verb))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes("bad"))
+            .mount(&old)
+            .await;
+    }
+    let state = make_state(vec![new.address().to_string()]);
+    let record = format!("HASH{}{}", blake3::hash(b"good"), old.address());
+    state.db.put(b"k", record.as_bytes()).unwrap();
+    assert!(matches!(
+        minikv_core::rebalance_all(state.clone()).await,
+        Err(Error::RebalanceFailed(1))
+    ));
+    assert_eq!(state.db.get(b"k").unwrap().unwrap(), record.as_bytes());
+    assert!(new.received_requests().await.unwrap().is_empty());
+    assert!(
+        old.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method != "DELETE")
+    );
+}
 
-    assert!(result.is_ok(), "rebalance should not error: {result:?}");
+#[tokio::test]
+async fn rebuild_validates_the_hash_directories_and_recovers_shards() {
+    use wiremock::matchers::path;
+    let server = MockServer::start().await;
+    for (url, name, kind) in [
+        ("/", "sv00", "directory"),
+        ("/sv00/", "ea", "directory"),
+        ("/sv00/ea/", "8f", "directory"),
+        ("/sv00/ea/8f/", "aGVsbG8=", "file"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(url))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"name": name,"type":kind,"mtime":"now"}])),
+            )
+            .mount(&server)
+            .await;
+    }
+    let state = make_state(vec![server.address().to_string()]);
+    minikv_core::rebuild_all(state.clone()).await.unwrap();
+    assert_eq!(
+        state.get_record(b"hello").await.unwrap().volumes,
+        [format!("{}/sv00", server.address())]
+    );
+}
+
+#[tokio::test]
+async fn listing_failure_is_reported() {
+    let server = MockServer::start().await;
+    let state = make_state(vec![server.address().to_string()]);
+    assert!(minikv_core::rebuild_all(state).await.is_err());
+}
+
+#[tokio::test]
+async fn corrupted_metadata_cannot_be_overwritten() {
+    let state = make_state(vec!["offline:8080".into()]);
+    state.db.put(b"broken", b"HASHbad").unwrap();
+    assert!(matches!(
+        state.write_to_replicas("broken", "body".into(), None).await,
+        Err(Error::RecordDecode(_))
+    ));
+    assert_eq!(state.db.get(b"broken").unwrap().unwrap(), b"HASHbad");
+}
+
+#[test]
+fn leveldb_pages_survive_reopen_and_deletions() {
+    use minikv_core::storage::leveldb::LevelDbStore;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = LevelDbStore::open(dir.path()).unwrap();
+        for key in ["a", "ab", "ac", "ad", "b"] {
+            db.put(key.as_bytes(), b"host").unwrap();
+        }
+        db.delete(b"ac").unwrap();
+    }
+    let db = LevelDbStore::open(dir.path()).unwrap();
+    assert_eq!(db.scan_page(b"a", b"ab", 1).unwrap()[0].0, b"ab");
+    assert_eq!(
+        db.scan_page(b"a", b"ab\0", 3).unwrap(),
+        [(b"ad".to_vec(), b"host".to_vec())]
+    );
+    assert_eq!(db.scan_all().unwrap().len(), 4);
+    db.delete_all().unwrap();
+    assert!(db.scan_all().unwrap().is_empty());
 }

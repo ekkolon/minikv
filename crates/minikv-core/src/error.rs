@@ -1,6 +1,26 @@
 /// Unified error type for minikv.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("invalid configuration: {0}")]
+    Configuration(String),
+    #[error("metadata worker failed: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+    #[error("object does not exist")]
+    NotFound,
+    #[error("operation forbidden for this object")]
+    Forbidden,
+    #[error("object is being modified")]
+    Busy,
+    #[error("no usable replica")]
+    Unavailable,
+    #[error("volume response exceeds the size limit")]
+    TooLarge,
+    #[error("invalid volume entry or object path")]
+    InvalidPath,
+    #[error("rebuild requires an empty database")]
+    NonEmptyDatabase,
+    #[error("rebalance failed for {0} keys")]
+    RebalanceFailed(usize),
     /// Errors from the rusty-leveldb storage engine.
     #[error("LevelDB error: {0}")]
     LevelDb(String),
