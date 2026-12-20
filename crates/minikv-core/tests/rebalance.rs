@@ -263,6 +263,11 @@ async fn corrupt_source_cannot_replace_the_last_copy() {
 async fn rebuild_validates_the_hash_directories_and_recovers_shards() {
     use wiremock::matchers::path;
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sv00/ea/8f/aGVsbG8="))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes("body"))
+        .mount(&server)
+        .await;
     for (url, name, kind) in [
         ("/", "sv00", "directory"),
         ("/sv00/", "ea", "directory"),
@@ -279,6 +284,11 @@ async fn rebuild_validates_the_hash_directories_and_recovers_shards() {
             .await;
     }
     let state = make_state(vec![server.address().to_string()]);
+    assert!(
+        minikv_core::rebuild::require_empty_volumes(&state)
+            .await
+            .is_err()
+    );
     minikv_core::rebuild::salvage_legacy(state.clone())
         .await
         .unwrap();
@@ -440,5 +450,56 @@ async fn journal_preserves_metadata_deletions_and_revision_order() {
     assert!(matches!(
         minikv_core::rebuild_all(persistent(&host, &corrupt_dir)).await,
         Err(Error::Integrity("recovery record checksum mismatch"))
+    ));
+}
+
+#[tokio::test]
+async fn recovery_rejects_missing_journal_copies_and_divergent_unhashed_replicas() {
+    let a = MockServer::start().await;
+    let b = MockServer::start().await;
+    let first = Volume::default();
+    let second = Volume::default();
+    for (server, volume) in [(&a, &first), (&b, &second)] {
+        Mock::given(wiremock::matchers::any())
+            .respond_with(volume.clone())
+            .mount(server)
+            .await;
+    }
+    let hosts = vec![a.address().to_string(), b.address().to_string()];
+    let open = |dir: &tempfile::TempDir| {
+        let mut state = make_state(hosts.clone());
+        Arc::get_mut(&mut state).unwrap().db =
+            Arc::new(minikv_core::storage::sqlite::SqliteStore::open(dir.path()).unwrap());
+        state
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = open(&dir);
+    minikv_core::rebuild::require_empty_volumes(&state)
+        .await
+        .unwrap();
+    state
+        .write_to_replicas("live", "body".into(), None)
+        .await
+        .unwrap();
+    let live = state.get_record(b"live").await.unwrap();
+    assert!(live.hash.is_none());
+    drop(state);
+
+    let body = live.path(b"live");
+    second.0.lock().unwrap().insert(body, b"different".to_vec());
+    let bad = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        minikv_core::rebuild_all(open(&bad)).await,
+        Err(Error::Integrity("recovered object checksum mismatch"))
+    ));
+    second
+        .0
+        .lock()
+        .unwrap()
+        .retain(|path, _| !path.ends_with(".json"));
+    let incomplete = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        minikv_core::rebuild_all(open(&incomplete)).await,
+        Err(Error::Integrity("incomplete live recovery record"))
     ));
 }

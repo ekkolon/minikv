@@ -11,22 +11,48 @@ x-volume: &volume
     retries: 5
   restart: unless-stopped
 
+x-coordinator: &coordinator
+  # Group 101 is the nginx worker group in the frontend image.
+  user: "65532:101"
+  command: [server, --socket, /run/minikv/coordinator.sock, --wait-for-lock, --protect, --accel-redirect]
+  environment:
+    MINIKV_DB: /data/db
+    MINIKV_VOLUMES: volume1:8080,volume2:8080,volume3:8080
+    MINIKV_REPLICAS: "3"
+    MINIKV_SUBVOLUMES: "10"
+  volumes:
+    - minikv-db:/data/db
+    - minikv-run:/run/minikv
+  depends_on:
+    minikv-init:
+      condition: service_completed_successfully
+    volume1:
+      condition: service_healthy
+    volume2:
+      condition: service_healthy
+    volume3:
+      condition: service_healthy
+  restart: unless-stopped
+  networks: [minikv-net]
+
 services:
   frontend:
     image: nginx:1.30-alpine
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
+      - minikv-run:/run/minikv:ro
       - ./nginx/nginx-frontend.conf:/etc/nginx/nginx.conf:ro
-    depends_on: [minikv]
+    depends_on: [minikv, standby]
     networks: [minikv-net]
     restart: unless-stopped
 
   minikv-init:
     image: busybox:1.37
-    command: ["chown", "65532:65532", "/data"]
+    command: ["chown", "65532:65532", "/data", "/run/minikv"]
     volumes:
       - minikv-db:/data
+      - minikv-run:/run/minikv
     network_mode: none
     restart: "no"
 
@@ -36,25 +62,12 @@ services:
       dockerfile: docker/Dockerfile
       target: runtime
     image: minikv:local
-    command: [server, --protect, --accel-redirect]
-    environment:
-      MINIKV_DB: /data/db
-      MINIKV_VOLUMES: volume1:8080,volume2:8080,volume3:8080
-      MINIKV_REPLICAS: "3"
-      MINIKV_SUBVOLUMES: "10"
-    volumes:
-      - minikv-db:/data/db
-    depends_on:
-      minikv-init:
-        condition: service_completed_successfully
-      volume1:
-        condition: service_healthy
-      volume2:
-        condition: service_healthy
-      volume3:
-        condition: service_healthy
-    restart: unless-stopped
-    networks: [minikv-net]
+    <<: *coordinator
+
+  standby:
+    <<: *coordinator
+    image: minikv:local
+    pull_policy: never
 
   volume1:
     <<: *volume
@@ -71,6 +84,7 @@ services:
 
 volumes:
   minikv-db:
+  minikv-run:
   volume1-data:
   volume2-data:
   volume3-data:

@@ -101,6 +101,19 @@ pub async fn salvage_legacy(state: Arc<AppState>) -> Result<(), Error> {
     state.db.finish_restore(0)
 }
 
+/// Prevent a new coordinator from treating existing bodies as an empty cluster.
+pub async fn require_empty_volumes(state: &AppState) -> Result<(), Error> {
+    for host in &state.volumes {
+        let entries = listing(state, format!("http://{host}/")).await?;
+        if entries.iter().any(|entry| entry.name != ".staging") {
+            return Err(Error::Integrity(
+                "new metadata requires empty volumes, run rebuild or migrate-leveldb",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse to mix a new revision counter with an existing journal.
 pub async fn require_unjournaled(state: &AppState) -> Result<(), Error> {
     for host in &state.volumes {
@@ -125,6 +138,9 @@ pub async fn checkpoint(state: &AppState) -> Result<(), Error> {
         for (key, value) in page {
             let record = Record::decode(&value)?;
             validate_hosts(state, &record)?;
+            if record.deleted == Deleted::No {
+                verify_replicas(state, &key, &record).await?;
+            }
             journal::publish(state, &key, Some(&record), &record.volumes).await?;
             start = key;
             start.push(0);
@@ -138,6 +154,27 @@ fn validate_hosts(state: &AppState, record: &Record) -> Result<(), Error> {
         .any(|v| !state.volumes.contains(v))
     {
         return Err(Error::Integrity("recovery requires every recorded volume"));
+    }
+    Ok(())
+}
+
+// A legacy record can lack a digest. Refuse to pick a winner when the
+// surviving copies disagree, even if checksums were disabled at write time.
+async fn verify_replicas(state: &AppState, key: &[u8], record: &Record) -> Result<(), Error> {
+    let path = record.path(key);
+    let mut first = None;
+    for volume in &record.volumes {
+        let url = format!("http://{volume}{path}");
+        let (_, actual) = crate::body::download(&state.http_client, &url, None).await?;
+        if record
+            .hash
+            .as_ref()
+            .is_some_and(|h| !actual.to_hex().eq_ignore_ascii_case(h))
+            || first.is_some_and(|digest| digest != actual)
+        {
+            return Err(Error::Integrity("recovered object checksum mismatch"));
+        }
+        first = Some(actual);
     }
     Ok(())
 }
@@ -276,18 +313,7 @@ pub async fn rebuild_all(state: Arc<AppState>) -> Result<(), Error> {
             if row.get::<_, i64>(2)? != row.get::<_, i64>(3)? {
                 return Err(Error::Integrity("incomplete live recovery record"));
             }
-            let path = record.path(key.as_bytes());
-            for volume in &record.volumes {
-                let url = format!("http://{volume}{path}");
-                let (_, actual) = crate::body::download(&state.http_client, &url, None).await?;
-                if record
-                    .hash
-                    .as_ref()
-                    .is_some_and(|h| !actual.to_hex().eq_ignore_ascii_case(h))
-                {
-                    return Err(Error::Integrity("recovered object checksum mismatch"));
-                }
-            }
+            verify_replicas(&state, key.as_bytes(), &record).await?;
         }
         state.db.put(key.as_bytes(), value.as_bytes())?;
     }

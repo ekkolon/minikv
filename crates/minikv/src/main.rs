@@ -44,11 +44,18 @@ async fn run(command: Command) -> Result<(), Error> {
         }
         Command::Server(args) => {
             validate_server(&args)?;
-            let db = SqliteStore::open(&args.common.db)?;
+            let db = if args.wait_for_lock {
+                tokio::select! {
+                    store = wait_for_store(&args.common.db) => store?,
+                    () = shutdown() => return Ok(()),
+                }
+            } else {
+                SqliteStore::open(&args.common.db)?
+            };
             let new = db.is_new()?;
             let mut state = configured(args.common, db)?;
             if new {
-                minikv_core::rebuild::require_unjournaled(&state).await?;
+                minikv_core::rebuild::require_empty_volumes(&state).await?;
             }
             state.vol_rewrite = state
                 .volumes
@@ -60,10 +67,20 @@ async fn run(command: Command) -> Result<(), Error> {
             state.protect = args.protect;
             state.checksum = args.checksum;
             state.accel_redirect = args.accel_redirect;
+            let router = build_router(Arc::new(state), args.upload_budget)?;
+            #[cfg(unix)]
+            if let Some(socket) = args.socket {
+                let listener = bind_socket(&socket)?;
+                info!(path = %socket.display(), "listening");
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown())
+                    .await?;
+                return Ok(());
+            }
             let listener =
                 tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], args.port))).await?;
             info!(addr = %listener.local_addr()?, "listening");
-            axum::serve(listener, build_router(Arc::new(state)))
+            axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown())
                 .await?;
         }
@@ -86,6 +103,48 @@ async fn run(command: Command) -> Result<(), Error> {
         Command::Rebalance(args) => rebalance_all(Arc::new(open(args)?)).await?,
     }
     Ok(())
+}
+
+// Only the directory lock owner may publish the frontend socket. Bind and
+// chmod it privately, then replace a stale socket from the previous process.
+#[cfg(unix)]
+fn bind_socket(path: &std::path::Path) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::{fs, io};
+    if let Ok(existing) = path.symlink_metadata()
+        && !existing.file_type().is_socket()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "expected a Unix socket",
+        ));
+    }
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = tempfile::tempdir_in(parent)?;
+    let pending = dir.path().join("socket");
+    let listener = tokio::net::UnixListener::bind(&pending)?;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o660))?;
+    fs::rename(pending, path)?;
+    Ok(listener)
+}
+
+// Do not bind a listener or open upload state until the exclusive lock is held.
+// Only lock contention is transient. A damaged store must fail startup.
+async fn wait_for_store(path: &std::path::Path) -> Result<SqliteStore, Error> {
+    let mut waiting = false;
+    loop {
+        match SqliteStore::open(path) {
+            Ok(store) => return Ok(store),
+            Err(minikv_core::Error::Busy) => {
+                if !waiting {
+                    info!("standby waiting for coordinator lock");
+                    waiting = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 async fn shutdown() {

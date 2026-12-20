@@ -80,7 +80,7 @@ async fn test_app(volumes: Vec<String>) -> axum::Router {
         vol_timeout: Duration::from_secs(5),
         http_client: build_volume_client().unwrap(),
     });
-    build_router(state)
+    build_router(state, 64 * 1024 * 1024).unwrap()
 }
 
 // ── GET on missing key => 404 ───────────────────────────────────────────────
@@ -519,7 +519,7 @@ async fn protected_batch_delete_honors_each_object_lock() {
         http_client: build_volume_client().unwrap(),
     });
     state.db.put(b"prefix/key", host.as_bytes()).unwrap();
-    let app = build_router(state.clone());
+    let app = build_router(state.clone(), 64 * 1024 * 1024).unwrap();
     let xml = "<Delete><Object><Key>key</Key></Object></Delete>";
     let guard = state.key_lock.try_lock("prefix/key").unwrap();
     assert_eq!(request(&app, "POST", "/prefix?delete", xml).await.0, 409);

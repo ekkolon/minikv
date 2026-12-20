@@ -117,7 +117,7 @@ impl Record {
         }
     }
 
-    /// Decode a raw the metadata store value into a `Record`.
+    /// Decode a stored metadata value.
     ///
     /// Returns `Err(Error::RecordDecode)` on malformed input.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
@@ -200,7 +200,7 @@ impl Record {
         })
     }
 
-    /// Encode a `Record` into its raw the metadata store byte representation.
+    /// Encode this record for storage in the database and recovery journal.
     ///
     /// Returns `Err(Error::HardDeleteEncode)` if `deleted == Hard`.
     /// Such records must never be written to the database.
@@ -239,7 +239,6 @@ impl Record {
             s.push('|');
         }
 
-        // 4. Volumes (required)
         if !valid_volumes(&self.volumes) {
             return Err(Error::RecordDecode("invalid volume list".into()));
         }

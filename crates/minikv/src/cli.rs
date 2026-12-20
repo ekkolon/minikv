@@ -85,6 +85,19 @@ pub struct ServerArgs {
     #[command(flatten)]
     pub common: CommonArgs,
 
+    /// Total staging budget for multipart uploads, in bytes (default 32 GiB).
+    #[arg(long, env="MINIKV_UPLOAD_BUDGET", default_value_t=32_i64*1024*1024*1024, value_parser=clap::value_parser!(i64).range(1024..))]
+    pub upload_budget: i64,
+
+    /// Wait for the active coordinator to release the local directory lock.
+    #[arg(long, env = "MINIKV_WAIT_FOR_LOCK")]
+    pub wait_for_lock: bool,
+
+    /// Serve over a Unix socket in a dedicated directory shared with the frontend.
+    #[cfg(unix)]
+    #[arg(long, env = "MINIKV_SOCKET", conflicts_with = "port")]
+    pub socket: Option<PathBuf>,
+
     /// Port to listen on.
     #[arg(long, env = "MINIKV_PORT", default_value = "3000")]
     pub port: u16,

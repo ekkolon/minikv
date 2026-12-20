@@ -16,6 +16,9 @@ name = "minikv_server"
 path = "src/lib.rs"
 
 [dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+blake3.workspace = true
 minikv-core = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
