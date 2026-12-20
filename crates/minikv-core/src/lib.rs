@@ -1,41 +1,12 @@
-//! `minikv_core`
+//! Replica placement, metadata storage and recovery for minikv.
 //!
-//! Core library for a deterministic, replicated object metadata layer.
+//! Use [`AppState`] for object operations. Its mutations take a per-key lock
+//! and return [`Error::Busy`] on contention. A [`MetadataStore`] is synchronous,
+//! so the async operations run storage calls on blocking workers.
 //!
-//! This crate provides the hashing, volume selection, record encoding,
-//! replication, rebuild, and rebalance logic required to maintain
-//! a consistent mapping between object keys and storage volumes.
-//!
-//! The system is designed around the following principles:
-//!
-//! - Deterministic key → path mapping (`key_to_path`)
-//! - Deterministic key → replica selection (`key_to_volume`)
-//! - Explicit, auditable record encoding (`Record`)
-//! - Metadata recovery from storage volumes (`rebuild_all`)
-//! - Convergence to ideal replica placement (`rebalance_all`)
-//!
-//! The crate does not implement an HTTP server. It focuses strictly on:
-//!
-//! - Metadata representation and storage abstraction (`MetadataStore`)
-//! - Volume interaction primitives (`remote_get`, `remote_put`, etc.)
-//! - Replica placement and reconciliation logic
-//!
-//! All replica selection and ordering is deterministic. Any change to
-//! hashing or volume selection logic will change placement and is therefore
-//! considered a breaking behavioural change.
-//!
-//! # High-Level Architecture
-//!
-//! - `hashing`     : Key-to-path and volume scoring primitives.
-//! - `volumes`     : Replica selection and rebalance detection.
-//! - `record`      : On-disk metadata encoding format.
-//! - `storage`     : Metadata storage abstraction.
-//! - `replication` : HTTP primitives for volume interaction.
-//! - `rebuild`     : Metadata reconstruction from volumes.
-//! - `rebalance`   : Migration to ideal replica sets.
-//! - `locking`     : Per-key concurrency control.
-//!
-//! This crate is intended to be embedded in a higher-level service.
+//! [`key_to_path`] and [`key_to_volume`] determine where existing objects live.
+//! [`rebalance_all`] moves live objects when the configured topology changes.
+//! [`rebuild_all`] recovers placement into an empty database from volume listings.
 
 pub mod error;
 pub mod hashing;

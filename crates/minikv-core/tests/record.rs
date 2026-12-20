@@ -171,3 +171,17 @@ fn round_trip_all_deleted_states_without_hash() {
         assert_eq!(rec, decoded, "round-trip failed for {deleted:?}");
     }
 }
+
+#[test]
+fn invalid_hash_boundary_and_header_bytes_are_errors() {
+    let hash = format!("HASH{}éhost", "a".repeat(63));
+    for raw in [
+        hash.as_str(),
+        "TYPEtext/plain\r\nX: value|host",
+        "host,,host",
+        "user@host",
+        "host/other",
+    ] {
+        assert!(Record::decode(raw.as_bytes()).is_err(), "{raw:?}");
+    }
+}

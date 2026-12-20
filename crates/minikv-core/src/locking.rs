@@ -24,6 +24,7 @@ pub struct KeyLock {
 }
 
 /// RAII guard that unlocks a key on drop.
+#[must_use = "dropping the guard releases the lock"]
 pub struct KeyGuard {
     map: Arc<DashMap<String, ()>>,
     key: String,
@@ -71,7 +72,6 @@ impl KeyLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc as StdArc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -109,25 +109,25 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_lock_contention() {
-        let kl = StdArc::new(KeyLock::new());
-        let wins = StdArc::new(AtomicUsize::new(0));
-        let mut handles = vec![];
-
+        let locks = KeyLock::new();
+        let wins = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..16 {
-            let kl = StdArc::clone(&kl);
-            let wins = StdArc::clone(&wins);
-            handles.push(tokio::spawn(async move {
-                if kl.try_lock("shared-key").is_some() {
+            let locks = locks.clone();
+            let wins = wins.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                let guard = locks.try_lock("shared-key");
+                if guard.is_some() {
                     wins.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
                 }
-            }));
+                barrier.wait().await;
+                drop(guard);
+            });
         }
-
-        for h in handles {
-            h.await.unwrap();
-        }
-
-        assert!(wins.load(Ordering::Relaxed) >= 1);
+        tasks.join_all().await;
+        assert_eq!(wins.load(Ordering::Relaxed), 1);
+        assert_eq!(locks.locked_count(), 0);
     }
 }

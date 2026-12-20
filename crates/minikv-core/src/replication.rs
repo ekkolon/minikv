@@ -74,10 +74,10 @@ pub async fn remote_put(client: &reqwest::Client, url: &str, body: Bytes) -> Res
 /// Only `200 OK` is considered success. Any other status results in
 /// `Error::RemoteStatus`.
 ///
-/// On success, returns the full response body as `Bytes`.
+/// Returns up to 32 MiB. Larger responses fail with [`Error::TooLarge`].
 pub async fn remote_get(client: &reqwest::Client, url: &str) -> Result<Bytes, Error> {
     debug!(url, "remote GET");
-    let resp = client.get(url).send().await.map_err(Error::HttpClient)?;
+    let mut resp = client.get(url).send().await.map_err(Error::HttpClient)?;
 
     if resp.status() != StatusCode::OK {
         return Err(Error::RemoteStatus {
@@ -86,7 +86,18 @@ pub async fn remote_get(client: &reqwest::Client, url: &str) -> Result<Bytes, Er
         });
     }
 
-    resp.bytes().await.map_err(Error::HttpClient)
+    const LIMIT: usize = 32 * 1024 * 1024;
+    if resp.content_length().is_some_and(|len| len > LIMIT as u64) {
+        return Err(Error::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > LIMIT - body.len() {
+            return Err(Error::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
 }
 
 /// Issue a HEAD request to check object existence at `url`.
@@ -125,16 +136,19 @@ pub async fn remote_head(
 ///
 /// Configuration choices:
 /// - Redirects disabled (volume servers serve objects directly).
-/// - Connection pool sized to 100 idle connections per host.
+/// - Connection pool sized to 16 idle connections per host.
 /// - Rustls TLS backend (no OpenSSL dependency).
 ///
 /// This client is intended to be constructed once and shared.
-pub fn build_volume_client() -> reqwest::Client {
+pub fn build_volume_client() -> Result<reqwest::Client, Error> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(100)
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(16)
         .build()
-        .expect("failed to build reqwest client: TLS backend unavailable")
+        .map_err(Error::from)
 }
 
 #[cfg(test)]
@@ -152,7 +166,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_volume_client();
+        let client = build_volume_client().unwrap();
         let result = remote_head(&client, &server.uri(), Duration::from_secs(5)).await;
         assert!(result.unwrap());
     }
@@ -166,7 +180,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_volume_client();
+        let client = build_volume_client().unwrap();
         let result = remote_head(&client, &server.uri(), Duration::from_secs(5)).await;
         assert!(!result.unwrap());
     }
@@ -180,7 +194,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_volume_client();
+        let client = build_volume_client().unwrap();
         let url = format!("{}/test", server.uri());
         remote_delete(&client, &url).await.unwrap();
     }
@@ -194,7 +208,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_volume_client();
+        let client = build_volume_client().unwrap();
         let url = format!("{}/test", server.uri());
         remote_delete(&client, &url).await.unwrap();
     }
@@ -208,7 +222,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_volume_client();
+        let client = build_volume_client().unwrap();
         let url = format!("{}/test", server.uri());
         remote_put(&client, &url, Bytes::from("hello"))
             .await
@@ -224,7 +238,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_volume_client();
+        let client = build_volume_client().unwrap();
         let url = format!("{}/test", server.uri());
         let body = remote_get(&client, &url).await.unwrap();
         assert_eq!(body, Bytes::from("hello"));

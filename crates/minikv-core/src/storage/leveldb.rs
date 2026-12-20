@@ -16,6 +16,9 @@ pub struct LevelDbStore {
 impl LevelDbStore {
     /// Open or create a database, taking its exclusive directory lock.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        if path.to_str().is_none() {
+            return Err(Error::Configuration("database path must be UTF-8".into()));
+        }
         let options = Options {
             paranoid_checks: true,
             ..Options::default()

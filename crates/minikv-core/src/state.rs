@@ -1,21 +1,14 @@
-//! Central application state shared across all request handlers.
-//!
-//! `AppState` holds all mutable and immutable state needed for request
-//! processing, including the LevelDB metadata store, per-key locks, multipart
-//! upload registry, volume configuration, and the shared HTTP client.
-//!
-//! All fields follow strict concurrency rules: immutable fields remain read-only,
-//! while mutable fields are protected by fine-grained locks (`KeyLock`, `DashMap`,
-//! or `tokio::sync::Mutex` for the DB). LevelDB operations that block are wrapped
-//! in `spawn_blocking` when used in async contexts to avoid holding async locks
-//! during blocking I/O.
+//! Shared coordinator configuration and serialized object mutations.
+
+use crate::Error;
+use crate::hashing::key_to_path;
+use crate::replication::{remote_delete, remote_put};
+use crate::storage::KeyValuePair;
+use crate::volumes::{key_to_volume, validate_placement};
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-
-use dashmap::DashMap;
-use tracing::{debug, warn};
 
 use crate::locking::KeyLock;
 use crate::record::{Deleted, Record};
@@ -29,11 +22,6 @@ pub struct AppState {
     /// Per-key write lock map. This is used to prevent concurrent PUT/DELETE on the same key.
     pub key_lock: KeyLock,
 
-    /// In-flight multipart upload IDs.
-    /// `DashMap` is used instead of `Mutex<HashMap>` to avoid a global lock.
-    pub upload_ids: DashMap<String, ()>,
-
-    // ---- configuration (read-only after startup) ----
     /// Ordered list of all volume server addresses.
     pub volumes: Vec<String>,
 
@@ -71,7 +59,7 @@ pub struct AppState {
     /// Requires a frontend nginx configured with `proxy_pass` to the
     /// coordinator and an `internal` proxy location for `/accel/`.
     /// The frontend nginx then fetches the object from the volume server
-    /// directly, serving the body with the coordinator\'s response headers
+    /// directly, serving the body with the coordinator's response headers
     /// (including `Content-Type` from stored metadata).
     ///
     /// When `false` (default), GET/HEAD returns a standard `302 Found`
@@ -80,194 +68,117 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Read a record from LevelDB.
-    ///
-    /// Returns `Record::not_found()` (deleted == Hard) when the key is absent.
-    pub async fn get_record(&self, key: &[u8]) -> Record {
-        match self.db.get(key) {
-            Ok(Some(bytes)) => match Record::decode(&bytes) {
-                Ok(rec) => rec,
-                Err(e) => {
-                    warn!(?e, key = ?String::from_utf8_lossy(key), "corrupt record in DB");
-                    Record::not_found()
-                }
-            },
-            Ok(None) => Record::not_found(),
-            Err(e) => {
-                warn!(?e, "LevelDB get error");
-                Record::not_found()
-            }
-        }
+    async fn storage<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&dyn MetadataStore) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || operation(db.as_ref())).await?
     }
 
-    /// Write a record to LevelDB.
-    ///
-    /// Returns `false` on any error (matching Go's bool-return pattern),
-    /// and logs the error. Callers translate `false` => HTTP 500.
-    pub async fn put_record(&self, key: &[u8], rec: Record) -> bool {
-        match rec.encode() {
-            Err(e) => {
-                warn!(?e, "attempted to encode invalid record");
-                false
-            }
-            Ok(bytes) => match self.db.put(key, &bytes) {
-                Ok(()) => {
-                    debug!(key = ?String::from_utf8_lossy(key), "record written");
-                    true
-                }
-                Err(e) => {
-                    warn!(?e, "LevelDB put error");
-                    false
-                }
-            },
-        }
+    /// Read a record. Only a missing key yields the hard-deleted sentinel.
+    pub async fn get_record(&self, key: &[u8]) -> Result<Record, Error> {
+        let key = key.to_vec();
+        self.storage(move |db| match db.get(&key)? {
+            Some(bytes) => Record::decode(&bytes),
+            None => Ok(Record::not_found()),
+        })
+        .await
     }
 
-    /// Hard-delete a key from LevelDB entirely.
-    pub async fn delete_record(&self, key: &[u8]) -> bool {
-        match self.db.delete(key) {
-            Ok(()) => true,
-            Err(e) => {
-                warn!(?e, "LevelDB delete error");
-                false
-            }
-        }
+    /// Read a bounded page in byte order, including the start key.
+    pub async fn scan_page(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KeyValuePair>, Error> {
+        let prefix = prefix.to_vec();
+        let start = start.to_vec();
+        self.storage(move |db| db.scan_page(&prefix, &start, limit))
+            .await
     }
 
-    /// Write an object to all configured replicas and update LevelDB.
+    pub(crate) async fn put_record(&self, key: &[u8], record: &Record) -> Result<(), Error> {
+        let key = key.to_vec();
+        let value = record.encode()?;
+        self.storage(move |db| db.put(&key, &value)).await
+    }
+
+    /// Publish an object after all replicas acknowledge the write.
     ///
-    /// Steps:
-    /// 1. Compute target volumes via `key_to_volume`.
-    /// 2. Mark key as SOFT-deleted in DB (partially written sentinel).
-    /// 3. Write body bytes to each replica.
-    /// 4. Optionally compute BLAKE3 hash of the body.
-    /// 5. Mark key as fully present (NO deletion) with optional hash.
-    ///
-    /// Returns the HTTP status code to send to the client (201 or 500).
+    /// An interrupted write leaves a hidden record that can be retried or deleted.
     pub async fn write_to_replicas(
         &self,
-        key: &[u8],
+        key: &str,
         body: bytes::Bytes,
         content_type: Option<String>,
-    ) -> u16 {
-        use crate::hashing::key_to_path;
-        use crate::replication::remote_put;
-        use crate::volumes::key_to_volume;
-
-        let kvolumes = key_to_volume(key, &self.volumes, self.replicas, self.subvolumes);
-
-        // Step 1: mark as in-progress (SOFT) so a crash doesn't leave
-        // a record pointing at volumes that were never written.
-        if !self
-            .put_record(
-                key,
-                Record {
-                    volumes: kvolumes.clone(),
-                    deleted: Deleted::Soft,
-                    hash: None,
-                    content_type: None,
-                },
-            )
-            .await
+    ) -> Result<(), Error> {
+        let _guard = self.key_lock.try_lock(key).ok_or(Error::Busy)?;
+        let key = key.as_bytes();
+        let current = self.get_record(key).await?;
+        if current.deleted == Deleted::No {
+            return Err(Error::Forbidden);
+        }
+        validate_placement(&self.volumes, self.replicas, self.subvolumes)?;
+        let path = key_to_path(key);
+        if key.is_empty()
+            || path.ends_with('/')
+            || path.contains("//")
+            || path.split('/').any(|s| s.len() > 255)
         {
-            return 500;
+            return Err(Error::InvalidPath);
         }
-
-        // Step 2: write to each replica.
-        let kp = key_to_path(key);
-        for volume in &kvolumes {
-            let url = format!("http://{volume}{kp}");
-            if let Err(e) = remote_put(&self.http_client, &url, body.clone()).await {
-                warn!(?e, url, "replica write failed");
-                return 500;
-            }
-        }
-
-        // Step 3: optionally compute content hash.
-        let hash = if self.checksum {
-            let digest = blake3::hash(&body);
-            Some(digest.to_hex().to_string())
-        } else {
-            None
+        let mut record = Record {
+            volumes: key_to_volume(key, &self.volumes, self.replicas, self.subvolumes),
+            deleted: Deleted::Soft,
+            hash: None,
+            content_type,
         };
-
-        // Step 4: mark as fully present.
-        if !self
-            .put_record(
-                key,
-                Record {
-                    volumes: kvolumes,
-                    deleted: Deleted::No,
-                    hash,
-                    content_type,
-                },
-            )
-            .await
-        {
-            return 500;
+        // Do not lose track of old replicas after a topology change.
+        if current.volumes.iter().any(|v| !record.volumes.contains(v)) {
+            return Err(Error::Forbidden);
         }
-
-        201
+        self.put_record(key, &record).await?;
+        for volume in &record.volumes {
+            remote_put(
+                &self.http_client,
+                &format!("http://{volume}{path}"),
+                body.clone(),
+            )
+            .await?;
+        }
+        if self.checksum {
+            record.hash = Some(blake3::hash(&body).to_hex().to_string());
+        }
+        record.deleted = Deleted::No;
+        self.put_record(key, &record).await
     }
 
-    /// Delete an object (soft or hard depending on `unlink`).
-    ///
-    /// Returns the HTTP status code: 204, 403, 404, or 500.
-    pub async fn delete(&self, key: &[u8], unlink: bool) -> u16 {
-        use crate::hashing::key_to_path;
-        use crate::replication::remote_delete;
-
-        let rec = self.get_record(key).await;
-
-        if rec.deleted == Deleted::Hard {
-            return 404;
-        }
-        if unlink && rec.deleted == Deleted::Soft {
-            return 404;
-        }
-        if !unlink && self.protect && rec.deleted == Deleted::No {
-            return 403;
-        }
-
-        // Mark as soft-deleted first.
-        if !self
-            .put_record(
-                key,
-                Record {
-                    volumes: rec.volumes.clone(),
-                    deleted: Deleted::Soft,
-                    hash: rec.hash.clone(),
-                    content_type: rec.content_type.clone(),
-                },
-            )
-            .await
-        {
-            return 500;
-        }
-
-        if unlink {
-            return 204;
-        }
-
-        // Hard delete: remove from volume servers, then from DB.
-        let kp = key_to_path(key);
-        let mut delete_error = false;
-        for volume in &rec.volumes {
-            let url = format!("http://{volume}{kp}");
-            if let Err(e) = remote_delete(&self.http_client, &url).await {
-                warn!(?e, url, "remote delete failed: possible orphan file");
-                delete_error = true;
+    /// Hide an object, or remove all replicas before deleting its metadata.
+    pub async fn delete(&self, key: &str, unlink: bool) -> Result<(), Error> {
+        let _guard = self.key_lock.try_lock(key).ok_or(Error::Busy)?;
+        let key = key.as_bytes();
+        let mut record = self.get_record(key).await?;
+        match record.deleted {
+            Deleted::Hard => return Err(Error::NotFound),
+            Deleted::Soft if unlink => return Err(Error::NotFound),
+            Deleted::No if self.protect && !unlink => return Err(Error::Forbidden),
+            Deleted::No => {
+                record.deleted = Deleted::Soft;
+                self.put_record(key, &record).await?;
             }
+            Deleted::Soft => {}
+        }
+        if unlink {
+            return Ok(());
         }
 
-        if delete_error {
-            return 500;
+        let path = key_to_path(key);
+        for volume in &record.volumes {
+            remote_delete(&self.http_client, &format!("http://{volume}{path}")).await?;
         }
-
-        if !self.delete_record(key).await {
-            return 500;
-        }
-
-        204
+        let key = key.to_vec();
+        self.storage(move |db| db.delete(&key)).await
     }
 }
