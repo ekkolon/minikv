@@ -4,9 +4,8 @@
 //! volume servers. Each function encodes strict success criteria and
 //! converts all transport or unexpected status failures into `Error`.
 //!
-//! These functions are intentionally minimal and side-effect free beyond
-//! logging. Higher-level retry or orchestration logic belongs in the
-//! caller.
+//! Each call performs one request. The client disables redirects and uses
+//! a total request timeout. Callers decide whether to retry a failure.
 
 use std::time::Duration;
 

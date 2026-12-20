@@ -44,9 +44,24 @@ jobs:
       - name: Test
         env:
           RUST_BACKTRACE: 1
-        run: cargo test --locked --workspace --all-features
+        run: cargo test --locked --workspace --all-features --release
 
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps
+
+  compose:
+    name: Compose smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: docker compose up --build --wait --wait-timeout 90
+      - run: bash scripts/test-compose
+      - if: failure()
+        run: docker compose logs --no-color --tail=100
+      - if: always()
+        run: docker compose down --volumes
