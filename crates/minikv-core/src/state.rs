@@ -186,7 +186,7 @@ impl AppState {
         // Step 3: optionally compute content hash.
         let hash = if self.checksum {
             let digest = blake3::hash(&body);
-            Some(hex::encode(digest.as_bytes()))
+            Some(digest.to_hex().to_string())
         } else {
             None
         };

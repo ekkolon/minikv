@@ -19,9 +19,9 @@ use crate::hashing::volume_score;
 
 /// Internal structure to store a volume with its score.
 #[derive(Debug)]
-struct ScoredVolume {
+struct ScoredVolume<'a> {
     score: [u8; 32],
-    volume: String,
+    volume: &'a str,
 }
 
 /// Deterministically select `replicas` volume addresses for a given key.
@@ -46,19 +46,19 @@ pub fn key_to_volume(
         .iter()
         .map(|v| ScoredVolume {
             score: volume_score(key, v),
-            volume: v.clone(),
+            volume: v,
         })
         .collect();
 
     // Stable descending sort by score (big-endian byte-wise)
-    scored.sort_by(|a, b| b.score.cmp(&a.score));
+    scored.sort_by_key(|v| std::cmp::Reverse(v.score));
 
     scored
         .into_iter()
         .take(replicas)
         .map(|sv| {
             if subvolumes == 1 {
-                sv.volume
+                sv.volume.to_owned()
             } else {
                 let last4 = &sv.score[28..32];
                 let svhash = u64::from(last4[0]) << 24
@@ -137,7 +137,7 @@ mod tests {
             .iter()
             .map(|v| (volume_score(b"hello", v), v.clone()))
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|v| std::cmp::Reverse(v.0));
 
         assert_eq!(top, &scored[0].1);
     }

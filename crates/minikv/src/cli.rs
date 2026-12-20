@@ -109,19 +109,8 @@ pub struct ServerArgs {
 
     /// Enable X-Accel-Redirect mode for GET/HEAD responses.
     ///
-    /// When enabled, the coordinator returns `X-Accel-Redirect: /accel/<host>/<path>`
-    /// instead of `302 Location`. A frontend nginx must be configured with:
-    ///
-    ///   proxy_pass http://coordinator:3000;
-    ///   location ~ ^/accel/([^/]+)/(.+)$ {
-    ///       internal;
-    ///       proxy_pass http://$1/$2;
-    ///   }
-    ///
-    /// This allows nginx to stream the object body while the coordinator controls
-    /// all response headers, including Content-Type from stored object metadata.
-    ///
-    /// When disabled (default), GET/HEAD returns a standard 302 redirect.
+    /// Requires a frontend with an internal location for trusted volumes.
+    /// See `nginx/nginx-frontend.conf` for the Docker Compose example.
     #[arg(long, env = "MINIKV_ACCEL_REDIRECT", default_value = "false")]
     pub accel_redirect: bool,
 

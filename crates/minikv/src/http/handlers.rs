@@ -190,7 +190,7 @@ async fn handle_get_head(state: &AppState, key: &[u8], _method: &Method) -> Resp
 
         // Probe volumes in random order; use the first responsive one.
         let mut shuffled = rec.volumes.clone();
-        shuffled.shuffle(&mut rand::thread_rng());
+        shuffled.shuffle(&mut rand::rng());
 
         let mut found_remote: Option<String> = None;
         for vol in &shuffled {

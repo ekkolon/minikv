@@ -22,26 +22,31 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          components: clippy, rustfmt
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustc --version
 
       - name: Setup Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
       - name: Check
         run: cargo fmt --all -- --check
 
       - name: Lint
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Build
-        run: cargo build --workspace --all-targets --all-features --release
+        run: cargo build --locked --workspace --all-targets --all-features --release
 
       - name: Test
         env:
           RUST_BACKTRACE: 1
-        run: cargo test --workspace --all-features --all-targets -- --nocapture
+        run: cargo test --locked --workspace --all-features
+
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps

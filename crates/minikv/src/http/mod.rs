@@ -31,6 +31,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         // Catch-all: every path, every method.
         // Non-standard methods (UNLINK, REBALANCE) require `any`.
-        .route("/*key", any(handlers::handle))
+        .route("/{*key}", any(handlers::handle))
         .with_state(state)
 }

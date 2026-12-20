@@ -105,7 +105,7 @@ fn key_to_volume_winner_is_highest_scorer() {
         .iter()
         .map(|v| (volume_score(b"hello", v), v.clone()))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|v| std::cmp::Reverse(v.0));
 
     assert_eq!(result[0], scored[0].1);
 }
