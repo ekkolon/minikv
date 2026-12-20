@@ -4,10 +4,13 @@
 //! and return [`Error::Busy`] on contention. A [`MetadataStore`] is synchronous,
 //! so the async operations run storage calls on blocking workers.
 //!
-//! [`key_to_path`] and [`key_to_volume`] determine where existing objects live.
+//! [`Record::path`] locates each generation. [`key_to_path`] maps legacy keys.
 //! [`rebalance_all`] moves live objects when the configured topology changes.
-//! [`rebuild_all`] recovers placement into an empty database from volume listings.
+//! [`rebuild_all`] replays the replicated journal and verifies live replicas.
 
+mod body;
+mod journal;
+pub use body::MAX_OBJECT_BYTES;
 pub mod error;
 pub mod hashing;
 pub mod locking;

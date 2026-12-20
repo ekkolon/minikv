@@ -6,12 +6,12 @@ members = ["crates/minikv", "crates/minikv-core"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Replicated object store with a LevelDB metadata coordinator"
+description = "Replicated object store with transactional metadata"
 license = "GPL-2.0-only"
 repository = "https://github.com/ekkolon/minikv"
 readme = "README.md"
 authors = ["Nelson Dominguez <ekkolon@proton.me>"]
-keywords = ["storage", "distributed", "leveldb", "object-store"]
+keywords = ["storage", "distributed", "sqlite", "object-store"]
 categories = ["database", "network-programming"]
 
 [workspace.dependencies]
@@ -31,6 +31,9 @@ bytes = { version = "1.12" }
 uuid = { version = "1", features = ["v4"] }
 rand = "0.10"
 rusty-leveldb = "4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile = "3"
+tokio-util = { version = "0.7", features = ["io"] }
 
 # Testing
 wiremock = "0.6"

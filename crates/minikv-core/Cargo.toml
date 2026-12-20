@@ -12,6 +12,10 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+rusqlite.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
+tokio-util.workspace = true
 mime = "0.3"
 thiserror.workspace = true
 tracing.workspace = true
@@ -21,12 +25,11 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
 rusty-leveldb = { workspace = true }
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 bytes = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "fs", "io-util"] }
 
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { workspace = true, features = ["full"] }
 wiremock = { workspace = true }

@@ -279,7 +279,9 @@ async fn rebuild_validates_the_hash_directories_and_recovers_shards() {
             .await;
     }
     let state = make_state(vec![server.address().to_string()]);
-    minikv_core::rebuild_all(state.clone()).await.unwrap();
+    minikv_core::rebuild::salvage_legacy(state.clone())
+        .await
+        .unwrap();
     assert_eq!(
         state.get_record(b"hello").await.unwrap().volumes,
         [format!("{}/sv00", server.address())]
@@ -305,17 +307,17 @@ async fn corrupted_metadata_cannot_be_overwritten() {
 }
 
 #[test]
-fn leveldb_pages_survive_reopen_and_deletions() {
-    use minikv_core::storage::leveldb::LevelDbStore;
+fn sqlite_pages_survive_reopen_and_deletions() {
+    use minikv_core::storage::sqlite::SqliteStore;
     let dir = tempfile::tempdir().unwrap();
     {
-        let db = LevelDbStore::open(dir.path()).unwrap();
+        let db = SqliteStore::open(dir.path()).unwrap();
         for key in ["a", "ab", "ac", "ad", "b"] {
             db.put(key.as_bytes(), b"host").unwrap();
         }
         db.delete(b"ac").unwrap();
     }
-    let db = LevelDbStore::open(dir.path()).unwrap();
+    let db = SqliteStore::open(dir.path()).unwrap();
     assert_eq!(db.scan_page(b"a", b"ab", 1).unwrap()[0].0, b"ab");
     assert_eq!(
         db.scan_page(b"a", b"ab\0", 3).unwrap(),
@@ -324,4 +326,119 @@ fn leveldb_pages_survive_reopen_and_deletions() {
     assert_eq!(db.scan_all().unwrap().len(), 4);
     db.delete_all().unwrap();
     assert!(db.scan_all().unwrap().is_empty());
+}
+
+/// Minimal WebDAV + autoindex for recovery tests. Directory order is deliberately reversed.
+#[derive(Clone, Default)]
+struct Volume(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+impl wiremock::Respond for Volume {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let path = req.url.path();
+        let mut files = self.0.lock().unwrap();
+        match req.method.as_str() {
+            "PUT" => {
+                files.insert(path.to_owned(), req.body.clone());
+                ResponseTemplate::new(201)
+            }
+            "DELETE" => {
+                files.remove(path);
+                ResponseTemplate::new(204)
+            }
+            "GET" if path.ends_with('/') => {
+                let mut entries = BTreeMap::new();
+                for name in files.keys().filter_map(|s| s.strip_prefix(path)) {
+                    let (name, kind) = name
+                        .split_once('/')
+                        .map_or((name, "file"), |(dir, _)| (dir, "directory"));
+                    entries.insert(
+                        name,
+                        serde_json::json!({"name":name,"type":kind,"mtime":"now"}),
+                    );
+                }
+                ResponseTemplate::new(200)
+                    .set_body_json(entries.into_values().rev().collect::<Vec<_>>())
+            }
+            "GET" => files.get(path).map_or_else(
+                || ResponseTemplate::new(404),
+                |bytes| ResponseTemplate::new(200).set_body_bytes(bytes.clone()),
+            ),
+            _ => ResponseTemplate::new(405),
+        }
+    }
+}
+
+fn persistent(host: &str, dir: &tempfile::TempDir) -> Arc<AppState> {
+    let mut state = make_state(vec![host.to_owned()]);
+    let app = Arc::get_mut(&mut state).unwrap();
+    app.db = Arc::new(minikv_core::storage::sqlite::SqliteStore::open(dir.path()).unwrap());
+    app.checksum = true;
+    state
+}
+
+#[tokio::test]
+async fn journal_preserves_metadata_deletions_and_revision_order() {
+    let volume = Volume::default();
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(volume.clone())
+        .mount(&server)
+        .await;
+    let host = server.address().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let state = persistent(&host, &dir);
+    for key in ["live", "hidden", "gone"] {
+        state
+            .write_to_replicas(key, "hello".into(), Some("text/plain".into()))
+            .await
+            .unwrap();
+    }
+    state.delete("hidden", true).await.unwrap();
+    state.delete("gone", false).await.unwrap();
+    let live = state.get_record(b"live").await.unwrap();
+    let hidden = state.get_record(b"hidden").await.unwrap();
+    assert!(live.generation.is_some());
+    drop(state);
+
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = persistent(&host, &restored_dir);
+    minikv_core::rebuild_all(restored.clone()).await.unwrap();
+    assert_eq!(restored.get_record(b"live").await.unwrap(), live);
+    assert_eq!(restored.get_record(b"hidden").await.unwrap(), hidden);
+    assert_eq!(
+        restored.get_record(b"gone").await.unwrap(),
+        minikv_core::Record::not_found()
+    );
+    restored
+        .write_to_replicas("gone", "new".into(), None)
+        .await
+        .unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let second = persistent(&host, &second_dir);
+    minikv_core::rebuild_all(second.clone()).await.unwrap();
+    assert_eq!(
+        second.get_record(b"gone").await.unwrap().deleted,
+        minikv_core::Deleted::No
+    );
+    volume
+        .0
+        .lock()
+        .unwrap()
+        .insert(live.path(b"live"), b"bad".to_vec());
+    let bad_dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        minikv_core::rebuild_all(persistent(&host, &bad_dir)).await,
+        Err(Error::Integrity(_))
+    ));
+    assert!(minikv_core::storage::sqlite::SqliteStore::open(bad_dir.path()).is_err());
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in volume.0.lock().unwrap().iter_mut() {
+        if name.ends_with(".json") {
+            bytes.push(b' ');
+        }
+    }
+    assert!(matches!(
+        minikv_core::rebuild_all(persistent(&host, &corrupt_dir)).await,
+        Err(Error::Integrity("recovery record checksum mismatch"))
+    ));
 }

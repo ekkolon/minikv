@@ -1,7 +1,7 @@
 # minikv
 
 minikv stores object bodies on nginx WebDAV servers and keeps their locations in
-one LevelDB database. A Rust coordinator handles writes, selects replicas and
+a local SQLite database. A Rust coordinator handles writes, selects replicas and
 routes reads. The frontend can stream a replica directly to the client.
 
 Use minikv on a trusted network. **The coordinator and volumes have no built-in
@@ -73,7 +73,7 @@ The `server`, `rebuild` and `rebalance` commands share the following options.
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--db` | `MINIKV_DB` | Required LevelDB directory |
+| `--db` | `MINIKV_DB` | Required local metadata directory |
 | `--volumes` | `MINIKV_VOLUMES` | Required comma-separated list of distinct HTTP hosts with optional ports, without schemes or paths |
 | `--replicas` | `MINIKV_REPLICAS` | Copies per object, from 1 to the volume count. Default 3 |
 | `--subvolumes` | `MINIKV_SUBVOLUMES` | Shards per volume, from 1 to 256. Default 10. Use 1 for an unsharded layout |
@@ -145,15 +145,10 @@ Completion buffers an additional copy. A full upload pool returns `503`.
 
 ## Storage and recovery
 
-**Back up LevelDB and the volume data together.** The coordinator is a single
-point of failure. If a database write fails, the coordinator refuses further
-database operations until it is restarted. Check the disk and restore a known
-good backup if needed. The LevelDB engine can report some table read failures
-as missing keys, so a missing key alone does not establish that its data was
-deleted.
-
-Stop writes and take a consistent backup before upgrading or
-changing placement. Run only one process against each database directory.
+Stop writes and back up the entire database directory and all volumes together.
+Use a local filesystem with reliable file locking. The server checks SQLite
+on startup and verifies each record when reading it. A storage error fails the
+request. Investigate disk errors before retrying.
 
 - **Write visibility.** A write first stores a hidden record, then sends the
   body to each volume and publishes the live record. Failed writes can leave
@@ -163,11 +158,33 @@ changing placement. Run only one process against each database directory.
   `Content-Blake3` reports that stored digest. Reads probe with HEAD and stream
   from nginx without rehashing the body. Clients that need verification must
   compare the received bytes with the digest.
-- **Placement.** The first two BLAKE3 digest bytes of the key select two
-  directory levels. The remaining path is standard Base64 of the key. Embedded
-  slashes can create subdirectories. New writes reject empty or oversized
-  filename components. Keep volume names stable because placement depends on
-  their exact spelling.
+- **Placement.** Each new body has a unique generation under `objects/`.
+  A delayed PUT or DELETE for an old generation cannot change its replacement.
+  Keep volume addresses stable. They determine replica placement.
+- **Recovery journal.** Before applying a metadata change locally, minikv writes
+  an immutable, checksummed revision under `minikv-v1/` on the replica hosts.
+  DELETE removes the bodies and records a tombstone. The journal retains key
+  names, previous metadata and deletion history. It grows with every mutation.
+  Include it in backups and restrict access like the database itself.
+
+### Upgrade from LevelDB
+
+Stop the old server. Back up the database and volumes before migration. Use
+an empty destination and the original volume addresses. Supply an independent
+count of all live and unlinked keys. The following example assumes 120 records.
+
+```sh
+./target/release/minikv migrate-leveldb --source ./backup/leveldb \
+  --expected-keys 120 --db ./data/sqlite \
+  --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
+```
+
+The importer scans a private copy and checks each entry against a point read.
+The legacy reader can skip damaged data. Verify the result against your inventory
+before starting the server with the new directory. Migration writes recovery
+records to the volumes and keeps the original body paths. If migration fails
+during publication, restore the volume backup and retry in a fresh directory.
+Never run old and new servers against the same volumes.
 
 ### Change replica placement
 
@@ -195,10 +212,18 @@ and scan the nginx JSON directory listings into an **empty, separate directory**
   --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
 ```
 
-Discard partial output after an error. Rebuild cannot recover digests, media
-types or deletion state. It can expose unlinked objects, stale copies and
-interrupted writes. Inspect the recovered keys and verify replica contents
-before serving the recovered database.
+Include all volumes that hold recovery records. The highest revision for each
+key determines visibility, placement, digest and media type. Rebuild downloads
+every live replica and checks any recorded digest. It rejects conflicting
+revisions, incomplete live records and damaged journal entries. Discard the
+destination after an error. A write interrupted after publishing its journal
+may appear in a rebuild even if the client received no response.
+
+Keep consistent backups. Losing every copy of a revision can erase evidence of
+a write or deletion. If only pre-upgrade bodies remain, `salvage-legacy` can
+index their Base64 filenames in a fresh directory. It cannot infer media types,
+checksums or deletion state and may expose partial or unlinked objects. Run it
+on isolated copies and inspect the results before serving any keys.
 
 ## Development
 

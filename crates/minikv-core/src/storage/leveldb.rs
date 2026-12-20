@@ -1,157 +1,81 @@
-//! Synchronous LevelDB storage. Async callers should use a blocking worker.
+//! Offline import only. LevelDB never serves live reads or writes.
+//!
+//! The legacy reader can skip damaged tables, so require an independent
+//! key count and compare the scan with point reads. Work on a private copy
+//! because opening LevelDB can mutate its log and manifest.
 
+use crate::{Error, MetadataStore, Record};
+use rusty_leveldb::{DB, LdbIterator, Options};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
 
-use rusty_leveldb::{DB, LdbIterator, Options, WriteBatch};
-
-use crate::error::Error;
-use crate::storage::{KeyValuePair, MetadataStore};
-
-/// A serialized LevelDB handle. Each mutation flushes the write log.
-pub struct LevelDbStore {
-    db: Mutex<Database>,
-}
-
-struct Database {
-    handle: DB,
-    failed: bool,
-}
-
-impl Database {
-    fn commit(&mut self, batch: WriteBatch) -> Result<(), Error> {
-        // The engine updates its memtable before flushing the log. After an
-        // error we cannot know which writes survived. Keep the directory
-        // lock but require recovery before serving further requests.
-        self.handle.write(batch, true).map_err(|error| {
-            self.failed = true;
-            Error::from(error)
-        })
+pub fn import(
+    source: &Path,
+    destination: &dyn MetadataStore,
+    expected: usize,
+) -> Result<(), Error> {
+    if !source.join("CURRENT").is_file() {
+        return Err(Error::Integrity("missing LevelDB CURRENT file"));
     }
-}
-
-impl LevelDbStore {
-    /// Open or create a database, taking its exclusive directory lock.
-    pub fn open(path: &Path) -> Result<Self, Error> {
-        if path.to_str().is_none() {
-            return Err(Error::Configuration("database path must be UTF-8".into()));
+    let copy = tempfile::tempdir()?;
+    for entry in source.read_dir()? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(Error::Integrity("expected only regular LevelDB files"));
         }
-        let options = Options {
+        std::fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+    }
+    let mut db = DB::open(
+        copy.path(),
+        Options {
+            create_if_missing: false,
             paranoid_checks: true,
             ..Options::default()
-        };
-        Ok(Self {
-            db: Mutex::new(Database {
-                handle: DB::open(path, options)?,
-                failed: false,
-            }),
-        })
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Database>, Error> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| Error::LevelDb("database lock poisoned".into()))?;
-        if db.failed {
-            return Err(Error::LevelDb(
-                "previous write failed, inspect storage and reopen the database".into(),
-            ));
+        },
+    )?;
+    let snapshot = db.get_snapshot();
+    let mut iter = db.new_iter()?;
+    let mut count = 0;
+    while iter.advance() {
+        let (key, value) = iter
+            .current()
+            .ok_or(Error::Integrity("invalid LevelDB iterator"))?;
+        if db.get_at(&snapshot, &key)?.as_deref() != Some(value.as_ref()) {
+            return Err(Error::Integrity("LevelDB scan disagrees with point read"));
         }
-        Ok(db)
-    }
-}
-
-impl MetadataStore for LevelDbStore {
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        let mut db = self.lock()?;
-        // DB::get discards read errors, making them indistinguishable from missing keys.
-        let snapshot = db.handle.get_snapshot();
-        Ok(db
-            .handle
-            .get_at(&snapshot, key)?
-            .map(|value| value.to_vec()))
-    }
-
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
-        let mut batch = WriteBatch::default();
-        batch.put(key, value);
-        self.lock()?.commit(batch)
-    }
-
-    fn delete(&self, key: &[u8]) -> Result<(), Error> {
-        let mut batch = WriteBatch::default();
-        batch.delete(key);
-        self.lock()?.commit(batch)
-    }
-
-    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KeyValuePair>, Error> {
-        self.scan_page(prefix, prefix, usize::MAX)
-    }
-
-    fn scan_page(
-        &self,
-        prefix: &[u8],
-        start: &[u8],
-        limit: usize,
-    ) -> Result<Vec<KeyValuePair>, Error> {
-        let mut db = self.lock()?;
-        let mut iter = db.handle.new_iter()?;
-        iter.seek(start.max(prefix));
-        let mut results = Vec::new();
-        while results.len() < limit {
-            let Some((key, value)) = iter.current() else {
-                break;
-            };
-            if !key.starts_with(prefix) {
-                break;
-            }
-            results.push((key.to_vec(), value.to_vec()));
-            if !iter.advance() {
-                break;
-            }
+        let name = std::str::from_utf8(&key).map_err(|_| Error::InvalidPath)?;
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(Error::InvalidPath);
         }
-        Ok(results)
+        Record::decode(&value)?;
+        destination.put(&key, &value)?;
+        count += 1;
     }
-
-    fn scan_all(&self) -> Result<Vec<KeyValuePair>, Error> {
-        self.scan_prefix(b"")
+    if expected != count {
+        return Err(Error::Integrity("unexpected LevelDB record count"));
     }
-
-    fn delete_all(&self) -> Result<(), Error> {
-        let mut db = self.lock()?;
-        let mut iter = db.handle.new_iter()?;
-        let mut batch = WriteBatch::default();
-        while iter.advance() {
-            if let Some((key, _)) = iter.current() {
-                batch.delete(&key);
-            }
-        }
-        drop(iter);
-        if batch.count() != 0 {
-            db.commit(batch)?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::sqlite::SqliteStore;
 
     #[test]
-    fn unavailable_store_rejects_reads_scans_and_writes_until_reopened() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = LevelDbStore::open(dir.path()).unwrap();
-        db.put(b"live", b"volume").unwrap();
-        db.lock().unwrap().failed = true;
-        assert!(db.get(b"live").is_err());
-        assert!(db.scan_all().is_err());
-        assert!(db.put(b"new", b"volume").is_err());
-        assert!(db.delete(b"live").is_err());
-        drop(db);
-        let reopened = LevelDbStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.get(b"live").unwrap().unwrap(), b"volume");
-        assert_eq!(reopened.get(b"new").unwrap(), None);
+    fn import_checks_count_and_preserves_hidden_records() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let mut source = DB::open(old.path(), Options::default()).unwrap();
+        source.put(b"hidden", b"DELETEDTYPEimage/png|vol").unwrap();
+        source.flush().unwrap();
+        drop(source);
+        assert!(SqliteStore::open(old.path()).is_err());
+        let target = SqliteStore::open(new.path()).unwrap();
+        assert!(import(old.path(), &target, 2).is_err());
+        import(old.path(), &target, 1).unwrap();
+        assert_eq!(
+            target.get(b"hidden").unwrap().unwrap(),
+            b"DELETEDTYPEimage/png|vol"
+        );
     }
 }

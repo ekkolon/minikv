@@ -15,8 +15,7 @@ use axum::{
 };
 use bytes::Bytes;
 use minikv_core::{
-    AppState, Deleted, key_to_path, key_to_volume, rebalance_key, record::valid_content_type,
-    remote_head,
+    AppState, Deleted, key_to_volume, rebalance_key, record::valid_content_type, remote_head,
 };
 use rand::seq::SliceRandom;
 use std::sync::Arc;
@@ -186,7 +185,7 @@ async fn read(state: &AppState, key: &str) -> Result<Response, StatusCode> {
             },
         )
         .header("Key-Volumes", record.volumes.join(","));
-    if let Some(hash) = record.hash {
+    if let Some(hash) = &record.hash {
         response = response.header("Content-Blake3", hash);
     }
     response = response.header(
@@ -198,7 +197,7 @@ async fn read(state: &AppState, key: &str) -> Result<Response, StatusCode> {
     );
 
     record.volumes.shuffle(&mut rand::rng());
-    let path = key_to_path(key.as_bytes());
+    let path = record.path(key.as_bytes());
     for volume in record.volumes {
         let target = format!("{volume}{path}");
         if !remote_head(
