@@ -1062,6 +1062,7 @@ name = "minikv"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "clap",
@@ -1070,6 +1071,7 @@ dependencies = [
  "minikv-core",
  "quick-xml",
  "rand 0.10.5",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1413,6 +1415,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -2114,6 +2118,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

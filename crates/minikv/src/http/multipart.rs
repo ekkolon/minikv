@@ -1,7 +1,8 @@
-//! Key-bound uploads. SQLite commits each part with its quota charge. Completion
-//! holds the session lock, but releases the database between consecutive parts.
+//! Shared HTTP validation for key-bound uploads. The local backend commits
+//! part data and quota charges in SQLite. Cluster sessions use replicated parts.
 
 use super::{s3::CompleteMultipartUpload, status, xml};
+use crate::cluster::uploads::Replicated;
 use axum::{http::StatusCode, response::Response};
 use bytes::Bytes;
 use minikv_core::{AppState, Error, KeyLock};
@@ -18,7 +19,99 @@ const MAX_PART: u32 = 10_000;
 const INVALID: StatusCode = StatusCode::BAD_REQUEST;
 
 #[derive(Clone)]
-pub(super) struct Uploads {
+pub(super) enum Uploads {
+    Local(Local),
+    Cluster(Arc<Replicated>),
+}
+
+impl Uploads {
+    pub fn open(root: Option<&Path>, budget: i64) -> Result<Self, Error> {
+        Ok(Self::Local(Local::open(root, budget)?))
+    }
+
+    pub async fn initiate(
+        &self,
+        key: String,
+        media: Option<String>,
+    ) -> Result<Response, StatusCode> {
+        let id = match self {
+            Self::Local(store) => store.initiate(key, media).await?,
+            Self::Cluster(store) => store.initiate(key, media).await.map_err(status)?,
+        };
+        Ok(xml(
+            StatusCode::OK,
+            format!(
+                "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+            ),
+        ))
+    }
+
+    pub async fn put(
+        &self,
+        key: &str,
+        id: Uuid,
+        number: u32,
+        body: Bytes,
+    ) -> Result<(), StatusCode> {
+        if !(1..=MAX_PART).contains(&number) || body.is_empty() || body.len() > 2 * 1024 * 1024 {
+            return Err(INVALID);
+        }
+
+        match self {
+            Self::Local(store) => store.put(key, id, number, body).await,
+            Self::Cluster(store) => store.put(key, id, number, body).await.map_err(status),
+        }
+    }
+
+    pub async fn abort(&self, key: &str, id: Uuid) -> Result<(), StatusCode> {
+        match self {
+            Self::Local(store) => store.abort(key, id).await,
+            Self::Cluster(store) => store.abort(key, id).await.map_err(status),
+        }
+    }
+
+    pub async fn complete(
+        &self,
+        state: &AppState,
+        key: &str,
+        id: Uuid,
+        body: &[u8],
+    ) -> Result<Response, StatusCode> {
+        let manifest =
+            CompleteMultipartUpload::parse(std::str::from_utf8(body).map_err(|_| INVALID)?)
+                .map_err(|_| INVALID)?;
+        if manifest.parts.is_empty()
+            || manifest.parts.len() > MAX_PART as usize
+            || manifest
+                .parts
+                .iter()
+                .any(|p| !(1..=MAX_PART).contains(&p.part_number))
+            || !manifest
+                .parts
+                .is_sorted_by(|a, b| a.part_number < b.part_number)
+        {
+            return Err(INVALID);
+        }
+
+        match self {
+            Self::Local(store) => store.complete(state, key, id, manifest).await,
+            Self::Cluster(store) => {
+                store
+                    .complete(
+                        key,
+                        id,
+                        manifest.parts.into_iter().map(|p| p.part_number).collect(),
+                    )
+                    .await
+                    .map_err(status)?;
+                Ok(xml(StatusCode::CREATED, "<CompleteMultipartUploadResult/>"))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Local {
     db: Arc<Mutex<Connection>>,
     locks: KeyLock,
     directory: PathBuf,
@@ -32,7 +125,7 @@ struct Staged {
     media: Option<String>,
 }
 
-impl Uploads {
+impl Local {
     pub fn open(root: Option<&Path>, budget: i64) -> Result<Self, Error> {
         let db = match root {
             Some(dir) => Connection::open(dir.join("uploads.sqlite3"))?,
@@ -100,7 +193,7 @@ impl Uploads {
         &self,
         key: String,
         media_type: Option<String>,
-    ) -> Result<Response, StatusCode> {
+    ) -> Result<Uuid, StatusCode> {
         let id = Uuid::new_v4();
         self.run(move |store| {
             let db = store.connection()?;
@@ -116,12 +209,7 @@ impl Uploads {
             Ok(())
         })
         .await?;
-        Ok(xml(
-            StatusCode::OK,
-            format!(
-                "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
-            ),
-        ))
+        Ok(id)
     }
 
     fn touch(db: &Connection, key: &str, id: &str) -> Result<(), Error> {
@@ -143,9 +231,6 @@ impl Uploads {
         number: u32,
         body: Bytes,
     ) -> Result<(), StatusCode> {
-        if !(1..=MAX_PART).contains(&number) || body.is_empty() || body.len() > 2 * 1024 * 1024 {
-            return Err(INVALID);
-        }
         let id = id.to_string();
         let key = key.to_owned();
         self.run(move |store| {
@@ -238,23 +323,8 @@ impl Uploads {
         state: &AppState,
         key: &str,
         id: Uuid,
-        body: &[u8],
+        manifest: CompleteMultipartUpload,
     ) -> Result<Response, StatusCode> {
-        let manifest =
-            CompleteMultipartUpload::parse(std::str::from_utf8(body).map_err(|_| INVALID)?)
-                .map_err(|_| INVALID)?;
-        if manifest.parts.is_empty()
-            || manifest.parts.len() > MAX_PART as usize
-            || manifest
-                .parts
-                .iter()
-                .any(|p| !(1..=MAX_PART).contains(&p.part_number))
-            || !manifest
-                .parts
-                .is_sorted_by(|a, b| a.part_number < b.part_number)
-        {
-            return Err(INVALID);
-        }
         let id = id.to_string();
         let _guard = self.locks.try_lock(&id).ok_or(StatusCode::CONFLICT)?;
         let name = key.to_owned();
@@ -293,7 +363,7 @@ impl Uploads {
 mod tests {
     use super::*;
 
-    async fn session(store: &Uploads) -> Uuid {
+    async fn session(store: &Local) -> Uuid {
         store
             .initiate("key".into(), Some("text/plain".into()))
             .await
@@ -315,14 +385,14 @@ mod tests {
     #[tokio::test]
     async fn restart_keeps_parts_and_quota_replacement_is_atomic() {
         let root = tempfile::tempdir().unwrap();
-        let uploads = Uploads::open(Some(root.path()), 1024).unwrap();
+        let uploads = Local::open(Some(root.path()), 1024).unwrap();
         let id = session(&uploads).await;
         uploads
             .put("key", id, 1, Bytes::from_static(b"old"))
             .await
             .unwrap();
         drop(uploads);
-        let uploads = Uploads::open(Some(root.path()), 1024).unwrap();
+        let uploads = Local::open(Some(root.path()), 1024).unwrap();
         assert_eq!(
             uploads.put("key", id, 2, Bytes::from_static(b"x")).await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -348,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn corrupt_staged_bytes_cannot_be_published() {
-        let uploads = Uploads::open(None, 1024).unwrap();
+        let uploads = Local::open(None, 1024).unwrap();
         let id = session(&uploads).await;
         uploads
             .put("key", id, 1, Bytes::from_static(b"x"))
@@ -367,7 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn expiry_skips_an_active_completion_and_releases_idle_parts() {
-        let uploads = Uploads::open(None, 1024).unwrap();
+        let uploads = Local::open(None, 1024).unwrap();
         let id = session(&uploads).await;
         uploads
             .put("key", id, 1, Bytes::from_static(b"x"))

@@ -5,6 +5,7 @@
 //! or add authorization middleware before serving requests.
 
 pub mod cli;
+pub mod cluster;
 mod error;
 pub mod http;
 

@@ -83,6 +83,15 @@ impl SqliteStore {
         })
     }
 
+    /// Highest reserved revision, including interrupted writes.
+    pub fn revision(&self) -> Result<i64, Error> {
+        Ok(self
+            .lock()?
+            .query_row("SELECT revision FROM state WHERE id=1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
     /// True until the first durable revision has been allocated.
     pub fn is_new(&self) -> Result<bool, Error> {
         Ok(self

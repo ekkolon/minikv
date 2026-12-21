@@ -8,7 +8,8 @@ use minikv_core::{
 use minikv_server::{
     Error,
     cli::{Cli, Command, CommonArgs, validate_common, validate_server},
-    http::build_router,
+    cluster::Cluster,
+    http::{build_router, cluster_router},
 };
 use std::{io::Write, net::SocketAddr, process::ExitCode, sync::Arc};
 use tracing::info;
@@ -44,45 +45,18 @@ async fn run(command: Command) -> Result<(), Error> {
         }
         Command::Server(args) => {
             validate_server(&args)?;
-            let db = if args.wait_for_lock {
-                tokio::select! {
-                    store = wait_for_store(&args.common.db) => store?,
-                    () = shutdown() => return Ok(()),
-                }
+            if args.cluster.etcd.is_empty() {
+                serve(args, None).await?;
             } else {
-                SqliteStore::open(&args.common.db)?
-            };
-            let new = db.is_new()?;
-            let mut state = configured(args.common, db)?;
-            if new {
-                minikv_core::rebuild::require_empty_volumes(&state).await?;
+                let owner = tokio::select! {
+                    cluster=Cluster::acquire(&args.cluster,args.common.db.clone())=>cluster?,
+                    ()=shutdown()=>return Ok(()),
+                };
+                tokio::select! {
+                    result=owner.maintain()=>result?,
+                    result=serve(args,Some(&owner))=>result?,
+                }
             }
-            state.vol_rewrite = state
-                .volumes
-                .iter()
-                .cloned()
-                .zip(args.public_volumes.unwrap_or_default())
-                .collect();
-            state.fallback = args.fallback;
-            state.protect = args.protect;
-            state.checksum = args.checksum;
-            state.accel_redirect = args.accel_redirect;
-            let router = build_router(Arc::new(state), args.upload_budget)?;
-            #[cfg(unix)]
-            if let Some(socket) = args.socket {
-                let listener = bind_socket(&socket)?;
-                info!(path = %socket.display(), "listening");
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(shutdown())
-                    .await?;
-                return Ok(());
-            }
-            let listener =
-                tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], args.port))).await?;
-            info!(addr = %listener.local_addr()?, "listening");
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
-                .await?;
         }
         Command::MigrateLeveldb {
             common,
@@ -165,12 +139,15 @@ async fn shutdown() {
 fn open(args: CommonArgs) -> Result<AppState, Error> {
     validate_common(&args)?;
     let db = SqliteStore::open(&args.db)?;
-    configured(args, db)
+    configured(args, Arc::new(db))
 }
 
-fn configured(args: CommonArgs, db: SqliteStore) -> Result<AppState, Error> {
+fn configured(
+    args: CommonArgs,
+    db: Arc<dyn minikv_core::MetadataStore>,
+) -> Result<AppState, Error> {
     Ok(AppState {
-        db: Arc::new(db),
+        db,
         key_lock: KeyLock::new(),
         volumes: args.volumes,
         vol_rewrite: Default::default(),
@@ -183,4 +160,64 @@ fn configured(args: CommonArgs, db: SqliteStore) -> Result<AppState, Error> {
         vol_timeout: args.voltimeout,
         http_client: build_volume_client()?,
     })
+}
+
+async fn serve(
+    args: minikv_server::cli::ServerArgs,
+    cluster: Option<&Cluster>,
+) -> Result<(), Error> {
+    let mut state = if let Some(cluster) = cluster {
+        configured(args.common, cluster.store())?
+    } else {
+        let db = if args.wait_for_lock {
+            tokio::select! {
+                store = wait_for_store(&args.common.db) => store?,
+                () = shutdown() => return Ok(()),
+            }
+        } else {
+            SqliteStore::open(&args.common.db)?
+        };
+        let new = db.is_new()?;
+        let state = configured(args.common, Arc::new(db))?;
+        if new {
+            minikv_core::rebuild::require_empty_volumes(&state).await?;
+        }
+
+        state
+    };
+    state.vol_rewrite = state
+        .volumes
+        .iter()
+        .cloned()
+        .zip(args.public_volumes.unwrap_or_default())
+        .collect();
+    state.fallback = args.fallback;
+    state.protect = args.protect;
+    state.checksum = args.checksum;
+    state.accel_redirect = args.accel_redirect;
+    let router = if let Some(owner) = cluster {
+        owner
+            .initialize(&state, &args.cluster, args.upload_budget)
+            .await?;
+        cluster_router(Arc::new(state), owner.clone(), args.upload_budget)
+    } else {
+        build_router(Arc::new(state), args.upload_budget)?
+    };
+    #[cfg(unix)]
+    if let Some(socket) = args.socket {
+        let listener = bind_socket(&socket)?;
+        info!(path = %socket.display(), "listening");
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown())
+            .await?;
+        return Ok(());
+    }
+    let listener =
+        tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], args.port))).await?;
+    info!(addr = %listener.local_addr()?, "listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+
+    Ok(())
 }

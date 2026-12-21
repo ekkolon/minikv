@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Exercise two independent coordinator disks, frontends and a real etcd quorum."""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
+
+BINARY = sys.argv[1] if len(sys.argv) > 1 else "target/debug/minikv"
+CLIENTS = (22379, 22381, 22383)
+VOLUMES = (22401, 22402, 22403)
+COORDINATORS = (22501, 22502)
+PROXIES = (22601, 22602)
+HOST = "127.0.0.1"
+
+
+def endpoint(port):
+    scheme = "https" if port in CLIENTS else "http"
+    return f"{scheme}://{HOST}:{port}"
+
+
+def certificates(root):
+    """Use a disposable test CA and a leaf accepted for both client and server use."""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, check=True, stderr=subprocess.DEVNULL)
+
+    common = ["-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
+    openssl("req", "-new", "-x509", *common, "-days", "1", "-subj", "/CN=test-ca",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
+            "-keyout", "ca.key", "-out", "ca.pem")
+    openssl("req", "-new", *common, "-subj", "/CN=localhost",
+            "-keyout", "node.key", "-out", "node.csr")
+    (root / "extensions").write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "authorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\n"
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=clientAuth,serverAuth\n"
+    )
+    openssl("x509", "-req", "-in", "node.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "node.pem")
+    identity = root / "identity.pem"
+    identity.write_bytes((root / "node.pem").read_bytes() + (root / "node.key").read_bytes())
+    context = ssl.create_default_context(cafile=root / "ca.pem")
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
+    context.load_cert_chain(identity)
+    return context
+
+
+def call(port, method, path, body=None, media="application/octet-stream", timeout=6):
+    if port in CLIENTS:
+        conn = http.client.HTTPSConnection(HOST, port, timeout=timeout, context=TLS)
+    else:
+        conn = http.client.HTTPConnection(HOST, port, timeout=timeout)
+    try:
+        conn.request(method, path, body, {"Content-Type": media})
+        response = conn.getresponse()
+        return response.status, response.read(), response.headers
+    finally:
+        conn.close()
+
+
+def expect(status, *args):
+    actual, body, headers = call(*args)
+    if actual != status:
+        raise AssertionError(f"{args[:3]} expected {status}, got {actual}")
+    return body, headers
+
+
+def wait_ready(port, path="/", status=204, timeout=35):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if call(port, "GET", path, timeout=1)[0] == status:
+                return
+        except ssl.SSLCertVerificationError:
+            raise
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(0.2)
+    raise TimeoutError(f"port {port} did not become ready")
+
+
+def exercise(root, start):
+    global TLS
+    TLS = certificates(root)
+    peers = ",".join(f"e{p}={endpoint(p + 1)}" for p in CLIENTS)
+    members = []
+    for port in CLIENTS:
+        members.append(start(
+            "etcd", "--name", f"e{port}", "--data-dir", root / str(port),
+            "--listen-client-urls", endpoint(port), "--advertise-client-urls", endpoint(port),
+            "--listen-peer-urls", endpoint(port + 1),
+            "--initial-advertise-peer-urls", endpoint(port + 1),
+            "--initial-cluster", peers,
+            "--cert-file", root / "node.pem", "--key-file", root / "node.key",
+            "--trusted-ca-file", root / "ca.pem", "--client-cert-auth",
+        ))
+    for port in VOLUMES:
+        start("scripts/volume", root / str(port), str(port))
+        wait_ready(port, status=200)
+    for port in CLIENTS:
+        wait_ready(port, "/health", 200)
+    meta, _ = expect(200, CLIENTS[0], "POST", "/v3/kv/range", b'{"key":"eA=="}', "application/json")
+    cluster_id = json.loads(meta)["header"]["cluster_id"]
+    hosts = ",".join(f"{HOST}:{port}" for port in VOLUMES)
+    settings = ["--volumes", hosts, "--replicas", "3"]
+    endpoints = ",".join(map(endpoint, CLIENTS))
+
+    def launch(port, *options):
+        return start(
+            BINARY, "server", "--db", root / str(port), "--port", str(port),
+            *settings, "--protect", *options,
+        )
+
+    # Seed with a stopped local installation, including an unlinked key.
+    local = launch(22500)
+    wait_ready(22500, "/seed/?list", 200)
+    expect(201, 22500, "PUT", "/seed/hidden", b"hidden")
+    expect(204, 22500, "UNLINK", "/seed/hidden")
+    expect(201, 22500, "PUT", "/seed/live", b"live")
+    local.terminate()
+    local.wait(timeout=5)
+
+    one, two = COORDINATORS
+    opts = ["--etcd", endpoints, "--etcd-cluster-id", cluster_id,
+            "--etcd-ca", root / "ca.pem", "--etcd-identity", root / "identity.pem"]
+    wrong = opts.copy()
+    wrong[3] = "1"
+    if launch(22506, *wrong).wait(timeout=8) == 0:
+        raise AssertionError("accepted wrong etcd cluster")
+    active = launch(one, *opts, "--etcd-seed", root / "22500")
+    wait_ready(one)
+    peer = launch(two, *opts)
+    frontends = []
+    for port in PROXIES:
+        frontends.append(start(
+            "haproxy", "-db", "-f", "deploy/haproxy.cfg",
+            MINIKV_BIND=f"{HOST}:{port}", MINIKV_COORDINATOR_A=f"{HOST}:{one}",
+            MINIKV_COORDINATOR_B=f"{HOST}:{two}",
+        ))
+        wait_ready(port)
+    a, b = PROXIES
+    expect(404, a, "GET", "/seed/hidden")
+    expect(302, a, "GET", "/seed/live")
+    expect(201, a, "PUT", "/gone", b"old")
+    expect(204, a, "UNLINK", "/gone")
+    expect(204, a, "DELETE", "/gone")
+    xml, _ = expect(200, a, "POST", "/large?uploads", b"", "application/x-test")
+    upload_id = ElementTree.fromstring(xml).findtext("UploadId")
+    url = f"/large?uploadId={upload_id}"
+    expect(403, a, "PUT", f"/other?uploadId={upload_id}&partNumber=1", b"wrong")
+    expect(200, a, "PUT", url + "&partNumber=1", b"old")
+    first = os.urandom(2 * 1024 * 1024)
+    expect(200, a, "PUT", url + "&partNumber=1", first)
+
+    # Simulate the loss of one host without releasing its sockets or local locks.
+    # Exercise at least one lease renewal before suspending the owner.
+    time.sleep(4)
+    expect(204, a, "GET", "/")
+    active.send_signal(signal.SIGSTOP)
+    frontends[0].kill()
+    members[0].kill()
+    wait_ready(two)
+    wait_ready(b)
+    expect(404, b, "GET", "/seed/hidden")
+    expect(404, b, "GET", "/gone")
+    expect(201, b, "PUT", "/replacement", b"new")
+    active.send_signal(signal.SIGCONT)
+    try:
+        status = call(one, "PUT", "/stale", b"old")[0]
+        if status != 503:
+            raise AssertionError(f"expired coordinator returned {status}")
+    except (OSError, http.client.HTTPException):
+        pass
+    active.wait(timeout=10)
+    expect(404, b, "GET", "/stale")
+    expect(200, b, "PUT", url + "&partNumber=2", b"tail")
+    manifest = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></Part>" \
+               b"<Part><PartNumber>2</PartNumber></Part></CompleteMultipartUpload>"
+    expect(201, b, "POST", url, manifest)
+    _, headers = expect(302, b, "GET", "/large")
+    assert headers["Content-Type"] == "application/x-test"
+    replica = urlsplit(headers["Location"])
+    for port in VOLUMES:
+        # The shard can differ across hosts.
+        files = list((root / str(port)).glob("sv*/objects/*/*/" + Path(replica.path).name))
+        assert len(files) == 1 and files[0].read_bytes() == first + b"tail"
+    for _ in range(50):
+        if not any((root / str(port) / "minikv-uploads" / upload_id).exists() for port in VOLUMES):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("completed upload retained staging files")
+    print("PASS takeover, stale writer fencing, seeding and cross-host multipart", flush=True)
+
+    members[1].kill()
+    try:
+        status = call(two, "PUT", "/no-quorum", b"unsafe")[0]
+        if status != 503:
+            raise AssertionError(f"no quorum, got {status}")
+    except (OSError, http.client.HTTPException):
+        pass
+    peer.wait(timeout=12)
+    subprocess.run([BINARY, "rebuild", "--db", root / "22503", *settings], check=True)
+    launch(22503)
+    wait_ready(22503, "/seed/?list", 200)
+    for key in ["no-quorum", "stale", "gone", "seed/hidden"]:
+        expect(404, 22503, "GET", "/" + key)
+    _, restored = expect(302, 22503, "GET", "/large")
+    assert restored["Content-Blake3"] == headers["Content-Blake3"]
+    assert restored["Content-Type"] == headers["Content-Type"]
+    print("PASS loss of quorum and recovery from volume journals")
+
+
+def main():
+    children = []
+
+    def start(*args, **env):
+        process = subprocess.Popen(args, env={**os.environ, **env})
+        children.append(process)
+        return process
+
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            exercise(Path(work), start)
+        finally:
+            for process in reversed(children):
+                if process.poll() is None:
+                    process.send_signal(signal.SIGCONT)
+                    process.terminate()
+            for process in children:
+                try:
+                    process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+if __name__ == "__main__":
+    main()
