@@ -46,6 +46,16 @@ jobs:
           RUST_BACKTRACE: 1
         run: cargo test --locked --workspace --all-features --release
 
+      - name: Test quorum loss and cross-host takeover
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 8
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work debian:trixie-slim sh -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends etcd-server nginx haproxy openssl python3 util-linux
+            runuser -u nobody -- env PATH=/usr/sbin:/usr/bin:/bin scripts/test-cluster target/release/minikv
+          '
+
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings

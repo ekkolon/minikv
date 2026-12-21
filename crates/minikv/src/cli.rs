@@ -57,7 +57,7 @@ pub enum Command {
 /// Arguments shared by server, rebuild, and rebalance.
 #[derive(Args, Debug, Clone)]
 pub struct CommonArgs {
-    /// Local SQLite metadata and upload directory.
+    /// Local SQLite directory, or private scratch space with --etcd.
     #[arg(long, env = "MINIKV_DB", required = true)]
     pub db: PathBuf,
 
@@ -84,6 +84,9 @@ pub struct CommonArgs {
 pub struct ServerArgs {
     #[command(flatten)]
     pub common: CommonArgs,
+
+    #[command(flatten)]
+    pub cluster: crate::cluster::Options,
 
     /// Total staging budget for multipart uploads, in bytes (default 32 GiB).
     #[arg(long, env="MINIKV_UPLOAD_BUDGET", default_value_t=32_i64*1024*1024*1024, value_parser=clap::value_parser!(i64).range(1024..))]
@@ -179,6 +182,17 @@ pub fn validate_common(args: &CommonArgs) -> Result<(), minikv_core::Error> {
 pub fn validate_server(args: &ServerArgs) -> Result<(), minikv_core::Error> {
     use minikv_core::{Error, volumes::valid_authority};
     validate_common(&args.common)?;
+    if !args.cluster.etcd.is_empty() {
+        #[cfg(unix)]
+        if args.socket.is_some() {
+            return Err(Error::Configuration("cluster mode requires TCP".into()));
+        }
+        if args.wait_for_lock {
+            return Err(Error::Configuration(
+                "cluster mode uses an etcd lease".into(),
+            ));
+        }
+    }
     if let Some(public) = &args.public_volumes
         && (public.len() != args.common.volumes.len() || !public.iter().all(|v| valid_authority(v)))
     {

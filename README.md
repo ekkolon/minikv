@@ -1,8 +1,8 @@
 # minikv
 
 minikv stores object bodies on nginx WebDAV servers and keeps their locations in
-a local SQLite database. A Rust coordinator handles writes, selects replicas and
-routes reads. The frontend can stream a replica directly to the client.
+SQLite or an etcd cluster. A Rust coordinator handles writes, selects replicas
+and routes reads. The frontend can stream a replica directly to the client.
 
 Use minikv on a trusted network. **The coordinator and volumes have no built-in
 authentication or TLS.** Anyone with access to a volume can read, replace or
@@ -40,7 +40,10 @@ Compose uses named volumes for the database and three WebDAV servers.
 
 ### Coordinator failover
 
-Compose starts two coordinator processes with `--wait-for-lock`. Only the
+For independent coordinator hosts and disks, follow the [multi-host guide](deploy/README.md).
+It covers etcd, two ingress hosts, migration, fencing and recovery.
+
+The local Compose example starts two coordinator processes with `--wait-for-lock`. Only the
 process holding the exclusive lock on `coordinator.lock` opens SQLite and
 listens for requests. If it exits, the other process acquires the lock and
 publishes a new Unix socket for nginx. Both use the same local directory and
@@ -96,7 +99,7 @@ The `server`, `rebuild` and `rebalance` commands share the following options.
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--db` | `MINIKV_DB` | Required local metadata directory |
+| `--db` | `MINIKV_DB` | Local metadata directory or cluster scratch directory |
 | `--volumes` | `MINIKV_VOLUMES` | Required comma-separated list of distinct HTTP hosts with optional ports, without schemes or paths |
 | `--replicas` | `MINIKV_REPLICAS` | Copies per object, from 1 to the volume count. Default 3 |
 | `--subvolumes` | `MINIKV_SUBVOLUMES` | Shards per volume, from 1 to 256. Default 10. Use 1 for an unsharded layout |
@@ -166,8 +169,9 @@ restart and expire after one hour of inactivity. Expired parts are reclaimed
 on startup and during subsequent uploads. A full pool returns `503`.
 
 Each part can hold 2 MiB. The maximum object size is 20,000 MiB across 10,000
-parts. The coordinator accepts up to 128 sessions and stores parts in
-`uploads.sqlite3` in the database directory. Set `--upload-budget` or
+parts. The coordinator accepts up to 128 sessions. Local mode stores parts in
+`uploads.sqlite3`. Cluster mode replicates parts to the volumes and commits
+their descriptors in etcd. Set `--upload-budget` or
 `MINIKV_UPLOAD_BUDGET` in bytes to limit staged data across all uploads. The
 default is 32 GiB, with a minimum charge of 1 KiB per part.
 
@@ -177,6 +181,9 @@ writes them in order to the temporary file and streams it to each replica.
 Provision the volume servers for the full object size as well.
 
 ## Storage and recovery
+
+The following procedures use local SQLite storage. For cluster operations,
+see [failover and recovery](deploy/README.md#failover-and-recovery).
 
 Stop writes and back up the entire database directory and all volumes together.
 Use a local filesystem with reliable file locking. The server checks SQLite

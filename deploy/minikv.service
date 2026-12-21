@@ -1,0 +1,25 @@
+[Unit]
+Description=minikv cluster coordinator
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=minikv
+UMask=0077
+EnvironmentFile=/etc/minikv/cluster.env
+LoadCredential=identity.pem:/etc/minikv/identity.pem
+ExecStart=/usr/local/bin/minikv server --db /var/lib/minikv --protect --etcd-ca /etc/minikv/ca.pem --etcd-identity %d/identity.pem
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

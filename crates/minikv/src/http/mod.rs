@@ -23,8 +23,53 @@ use multipart::Uploads;
 /// `upload_budget` limits the total charge for staged parts in bytes.
 pub fn build_router(state: Arc<AppState>, upload_budget: i64) -> Result<Router, Error> {
     let uploads = Uploads::open(state.db.directory(), upload_budget)?;
+    Ok(routes(state, uploads))
+}
+
+/// Serve an elected coordinator. The root readiness probe checks ownership
+/// with the same linearizable transaction used on the data path.
+pub fn cluster_router(
+    state: Arc<AppState>,
+    cluster: crate::cluster::Cluster,
+    budget: i64,
+) -> Router {
+    let store = Arc::new(crate::cluster::uploads::Replicated::new(
+        state.clone(),
+        &cluster,
+        budget,
+    ));
+    let weak = Arc::downgrade(&store);
+    let cleanup = store.cleanup.clone();
+    tokio::spawn(async move {
+        loop {
+            let Some(store) = weak.upgrade() else {
+                break;
+            };
+            if let Err(error) = store.sweep().await {
+                tracing::warn!(%error,"staged upload cleanup deferred");
+            }
+            drop(store);
+            tokio::select! {
+                ()=cleanup.notified()=>{},
+                ()=tokio::time::sleep(std::time::Duration::from_secs(30))=>{},
+            }
+        }
+    });
+    routes(state, Uploads::Cluster(store)).route(
+        "/",
+        axum::routing::get(move || async move {
+            cluster
+                .ready()
+                .await
+                .map(|()| StatusCode::NO_CONTENT)
+                .map_err(status)
+        }),
+    )
+}
+
+fn routes(state: Arc<AppState>, uploads: Uploads) -> Router {
     let capacity = Arc::new(Semaphore::new(32));
-    Ok(Router::new()
+    Router::new()
         .route("/{*key}", any(handlers::handle))
         .layer(Extension(uploads))
         .layer(axum::middleware::from_fn(
@@ -54,7 +99,7 @@ pub fn build_router(state: Arc<AppState>, upload_budget: i64) -> Result<Router, 
                 }
             },
         ))
-        .with_state(state))
+        .with_state(state)
 }
 
 fn status(error: Error) -> StatusCode {
@@ -63,7 +108,7 @@ fn status(error: Error) -> StatusCode {
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Busy => StatusCode::CONFLICT,
         Error::InvalidPath => StatusCode::BAD_REQUEST,
-        Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Unavailable | Error::Quorum => StatusCode::SERVICE_UNAVAILABLE,
         Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         other => {
             tracing::error!(error = %other, "object operation failed");

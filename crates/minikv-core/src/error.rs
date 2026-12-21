@@ -19,6 +19,8 @@ pub enum Error {
     Forbidden,
     #[error("object is being modified")]
     Busy,
+    #[error("coordinator lease lost or etcd quorum unavailable")]
+    Quorum,
     #[error("no usable replica")]
     Unavailable,
     #[error("volume response exceeds the size limit")]
