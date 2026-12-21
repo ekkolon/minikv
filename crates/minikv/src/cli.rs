@@ -25,7 +25,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run the HTTP metadata coordinator server.
-    Server(ServerArgs),
+    Server(Box<ServerArgs>),
 
     /// Import an offline LevelDB backup and replicate its metadata.
     MigrateLeveldb {
@@ -39,8 +39,14 @@ pub enum Command {
         expected_keys: usize,
     },
 
-    /// Salvage pre-journal bodies. This can expose deleted and partial objects.
-    SalvageLegacy(CommonArgs),
+    /// Recover pre-journal bodies. Keys stay hidden unless the inventory marks them live.
+    SalvageLegacy {
+        #[command(flatten)]
+        common: CommonArgs,
+        /// Trusted JSON Lines file with key, state and optional content_type and blake3.
+        #[arg(long)]
+        inventory: Option<PathBuf>,
+    },
 
     /// Recover metadata from the replicated journal into a fresh directory.
     ///
@@ -87,6 +93,14 @@ pub struct ServerArgs {
 
     #[command(flatten)]
     pub cluster: crate::cluster::Options,
+
+    /// Import a legacy installation before listening. Requires a separate --db.
+    #[arg(long, requires = "expected_keys", conflicts_with = "etcd")]
+    pub upgrade_from_leveldb: Option<PathBuf>,
+
+    /// Independent count of live and unlinked keys for a LevelDB cutover.
+    #[arg(long, requires = "upgrade_from_leveldb")]
+    pub expected_keys: Option<usize>,
 
     /// Total staging budget for multipart uploads, in bytes (default 32 GiB).
     #[arg(long, env="MINIKV_UPLOAD_BUDGET", default_value_t=32_i64*1024*1024*1024, value_parser=clap::value_parser!(i64).range(1024..))]
@@ -245,7 +259,7 @@ mod validation {
         let Command::Server(server) = cli.command else {
             unreachable!()
         };
-        server
+        *server
     }
 
     #[test]

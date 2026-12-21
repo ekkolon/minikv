@@ -27,7 +27,7 @@ pub enum Error {
     TooLarge,
     #[error("invalid volume entry or object path")]
     InvalidPath,
-    #[error("rebuild requires an empty database")]
+    #[error("recovery and migration require an empty database")]
     NonEmptyDatabase,
     #[error("rebalance failed for {0} keys")]
     RebalanceFailed(usize),

@@ -1073,6 +1073,7 @@ dependencies = [
  "rand 0.10.5",
  "reqwest",
  "rusqlite",
+ "rusty-leveldb",
  "serde",
  "serde_json",
  "tempfile",

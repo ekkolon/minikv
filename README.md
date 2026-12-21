@@ -43,7 +43,7 @@ Compose uses named volumes for the database and three WebDAV servers.
 For independent coordinator hosts and disks, follow the [multi-host guide](deploy/README.md).
 It covers etcd, two ingress hosts, migration, fencing and recovery.
 
-The local Compose example starts two coordinator processes with `--wait-for-lock`. Only the
+Local Compose starts two coordinators with `--wait-for-lock`. Only the
 process holding the exclusive lock on `coordinator.lock` opens SQLite and
 listens for requests. If it exits, the other process acquires the lock and
 publishes a new Unix socket for nginx. Both use the same local directory and
@@ -210,9 +210,28 @@ before retrying.
 
 ### Upgrade from LevelDB
 
-Stop the old server. Back up the database and volumes before migration. Use
-an empty destination and the original volume addresses. Supply an independent
-count of all live and unlinked keys. The following example assumes 120 records.
+Take a consistent backup of the database and volumes. Drain writes and count
+all live and unlinked keys independently. Use a separate, empty destination
+and the original volume addresses. The examples assume 120 records.
+
+To have the new server wait for the old Rust server to exit, run the following
+command, then stop the old server. Keep the old service from restarting.
+
+```sh
+./target/release/minikv server --db ./data/sqlite --wait-for-lock \
+  --upgrade-from-leveldb ./data/leveldb --expected-keys 120 \
+  --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
+```
+
+The replacement waits for the LevelDB `LOCK` file, imports the records and
+starts listening only after verification and journal publication. Allow
+downtime for the import and a full read of every live replica. The server
+keeps the legacy lock until it exits. After cutover, retire the old service
+and remove `--upgrade-from-leveldb` and `--expected-keys` before restarting.
+The upgrade command refuses an already populated destination.
+
+To inspect the result before starting the server, use the offline command
+instead. Use a complete copy of the stopped database, including `LOCK`.
 
 ```sh
 ./target/release/minikv migrate-leveldb --source ./backup/leveldb \
@@ -220,14 +239,11 @@ count of all live and unlinked keys. The following example assumes 120 records.
   --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
 ```
 
-The importer scans a private copy and checks each entry against a point read.
-It downloads the live replicas, checks that their bytes agree and verifies any
-stored digest.
-The legacy reader can skip damaged data. Verify the result against your inventory
-before starting the server with the new directory. Migration writes recovery
-records to the volumes and keeps the original body paths. If migration fails
-during publication, restore the volume backup and retry in a fresh directory.
-Never run old and new servers against the same volumes.
+Both paths scan a private copy and compare every entry to a point read.
+They verify the live replicas, check stored digests and compute missing ones.
+The legacy reader can skip damaged data. Check the result against your
+inventory. If publication fails, restore the matching volume backup and retry
+in a fresh directory. Never run two independent writers on the same volumes.
 
 ### Change replica placement
 
@@ -264,11 +280,41 @@ entries. Discard the destination after an error. A write interrupted after
 publishing its journal may appear in a rebuild even if the client received
 no response.
 
-Keep consistent backups. Losing every copy of a revision can erase evidence of
-a write or deletion. If only pre-upgrade bodies remain, `salvage-legacy` can
-index their Base64 filenames in a fresh directory. It cannot infer media types,
-checksums or deletion state and may expose partial or unlinked objects. Run it
-on isolated copies and inspect the results before serving any keys.
+Losing every copy of a revision can erase evidence of a write or deletion.
+Keep consistent backups of the entire cluster.
+
+### Recover pre-journal volumes without LevelDB
+
+Work on isolated copies. `salvage-legacy` indexes the Base64 filenames,
+compares matching bodies across replicas and computes BLAKE3 digests. A
+recomputed digest describes the surviving bytes. Only an independent digest
+can tell you whether those bytes match the original.
+
+**Recovered keys stay hidden by default.** A body alone cannot distinguish
+a live key from an unlinked key or an interrupted write. To restore known
+states and media types, supply a trusted JSON Lines inventory. Use one entry
+per key, without a leading slash.
+
+```jsonl
+{"key":"photos/a.png","state":"live","content_type":"image/png"}
+{"key":"photos/b.png","state":"unlinked"}
+{"key":"photos/c.png","state":"deleted"}
+```
+
+```sh
+./target/release/minikv salvage-legacy --db ./data/salvaged \
+  --inventory ./backup/keys.jsonl \
+  --volumes 127.0.0.1:8001 --replicas 1 --subvolumes 1
+```
+
+For `live` and `unlinked`, at least one body must exist. Optional `blake3`
+values must be 64 hexadecimal digits and match every copy. A `deleted` entry
+writes a tombstone without erasing any surviving file. Omitted keys stay
+hidden. Duplicate entries, invalid metadata and conflicting copies stop the
+import before publication. Omit `--inventory` to quarantine all keys. Review
+them with `?unlinked` and repeat recovery on clean copies with the corrected
+inventory. A volume without a journal cannot supply past revisions or a
+missing media type.
 
 ## Development
 
