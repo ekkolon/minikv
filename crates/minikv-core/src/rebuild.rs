@@ -3,6 +3,8 @@
 //! Normal recovery uses only versioned events. Legacy filename salvage is
 //! a separate operation because old bodies contain no visibility metadata.
 
+mod inventory;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -30,16 +32,19 @@ async fn listing(state: &AppState, url: String) -> Result<Vec<AutoindexEntry>, E
 async fn recover(state: &AppState, volume: &str, path: &str) -> Result<(), Error> {
     let encoded = path.get(7..).ok_or(Error::InvalidPath)?;
     let bytes = STANDARD.decode(encoded).map_err(|_| Error::InvalidPath)?;
-    if bytes.is_empty() || key_to_path(&bytes) != path {
+    if bytes.is_empty() || bytes.len() > 3000 || key_to_path(&bytes) != path {
         return Err(Error::InvalidPath);
     }
     let key = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidPath)?;
+    if key.chars().any(char::is_control) {
+        return Err(Error::InvalidPath);
+    }
     let _guard = state.key_lock.try_lock(key).ok_or(Error::Busy)?;
     let mut record = state.get_record(&bytes).await?;
-    if record.deleted == Deleted::Soft || record.volumes.iter().any(|v| v == volume) {
+    if record.volumes.iter().any(|v| v == volume) {
         return Ok(());
     }
-    record.deleted = Deleted::No;
+    record.deleted = Deleted::Soft;
     record.volumes.push(volume.to_owned());
     let ideal = key_to_volume(&bytes, &state.volumes, state.replicas, state.subvolumes);
     record.volumes.sort_by_key(|v| {
@@ -86,18 +91,33 @@ async fn scan_legacy_volume(state: &AppState, host: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Recover into an empty, offline database. Discard partial output on error.
-///
-/// Checksums, media types and deletion state are absent from volume listings.
-/// Inspect the recovered keys before serving them.
+/// Verify surviving legacy bodies and keep every key hidden.
 pub async fn salvage_legacy(state: Arc<AppState>) -> Result<(), Error> {
+    salvage_with_inventory(state, None).await
+}
+
+/// Recover into an empty directory. Only a trusted inventory may restore visibility.
+///
+/// Each JSON line names a key and state (`live`, `unlinked` or `deleted`).
+/// Verify all surviving copies and any supplied BLAKE3 digest before publication.
+pub async fn salvage_with_inventory(
+    state: Arc<AppState>,
+    inventory: Option<&std::path::Path>,
+) -> Result<(), Error> {
     validate_placement(&state.volumes, state.replicas, state.subvolumes)?;
     require_unjournaled(&state).await?;
     state.db.begin_restore()?;
     for host in &state.volumes {
         scan_legacy_volume(&state, host).await?;
     }
-    checkpoint(&state).await?;
+    let entries = inventory
+        .map(|path| inventory::Inventory::apply(&state, path))
+        .transpose()?;
+    verify_import(&state, true).await?;
+    if let Some(entries) = entries {
+        entries.publish_deletions(&state).await?;
+    }
+    publish_import(&state).await?;
     state.db.finish_restore(0)
 }
 
@@ -118,7 +138,12 @@ pub async fn require_empty_volumes(state: &AppState) -> Result<(), Error> {
 pub async fn require_unjournaled(state: &AppState) -> Result<(), Error> {
     for host in &state.volumes {
         let root = listing(state, format!("http://{host}/")).await?;
-        if root.iter().any(|entry| entry.name == "minikv-v1") {
+        if root.iter().any(|entry| {
+            matches!(
+                entry.name.as_str(),
+                "minikv-v1" | "objects" | "minikv-uploads"
+            )
+        }) {
             return Err(Error::Integrity(
                 "volume already contains a recovery journal, use rebuild",
             ));
@@ -129,6 +154,36 @@ pub async fn require_unjournaled(state: &AppState) -> Result<(), Error> {
 
 /// Export legacy metadata on the volumes before enabling writes.
 pub async fn checkpoint(state: &AppState) -> Result<(), Error> {
+    verify_import(state, false).await?;
+    publish_import(state).await
+}
+
+// A bad final row must not leave the first rows in the recovery journal.
+// Hidden LevelDB entries may refer to a write that never reached all replicas.
+async fn verify_import(state: &AppState, include_hidden: bool) -> Result<(), Error> {
+    let mut start = Vec::new();
+    loop {
+        let page = state.scan_page(b"", &start, 128).await?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in page {
+            let mut record = Record::decode(&value)?;
+            validate_hosts(state, &record)?;
+            if include_hidden || record.deleted == Deleted::No {
+                let digest = verify_replicas(state, &key, &record).await?;
+                if record.hash.is_none() {
+                    record.hash = Some(digest.to_hex().to_string());
+                    state.db.put(&key, &record.encode()?)?;
+                }
+            }
+            start = key;
+            start.push(0);
+        }
+    }
+}
+
+async fn publish_import(state: &AppState) -> Result<(), Error> {
     let mut start = Vec::new();
     loop {
         let page = state.scan_page(b"", &start, 128).await?;
@@ -137,10 +192,6 @@ pub async fn checkpoint(state: &AppState) -> Result<(), Error> {
         }
         for (key, value) in page {
             let record = Record::decode(&value)?;
-            validate_hosts(state, &record)?;
-            if record.deleted == Deleted::No {
-                verify_replicas(state, &key, &record).await?;
-            }
             journal::publish(state, &key, Some(&record), &record.volumes).await?;
             start = key;
             start.push(0);
@@ -160,7 +211,11 @@ fn validate_hosts(state: &AppState, record: &Record) -> Result<(), Error> {
 
 // A legacy record can lack a digest. Refuse to pick a winner when the
 // surviving copies disagree, even if checksums were disabled at write time.
-async fn verify_replicas(state: &AppState, key: &[u8], record: &Record) -> Result<(), Error> {
+async fn verify_replicas(
+    state: &AppState,
+    key: &[u8],
+    record: &Record,
+) -> Result<blake3::Hash, Error> {
     let path = record.path(key);
     let mut first = None;
     for volume in &record.volumes {
@@ -176,7 +231,7 @@ async fn verify_replicas(state: &AppState, key: &[u8], record: &Record) -> Resul
         }
         first = Some(actual);
     }
-    Ok(())
+    first.ok_or(Error::Integrity("no replicas for recovered object"))
 }
 
 async fn read_event(state: &AppState, url: &str, path: &str) -> Result<Event, Error> {

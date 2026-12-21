@@ -39,5 +39,6 @@ form_urlencoded = "1"
 url = "2"
 
 [dev-dependencies]
+rusty-leveldb.workspace = true
 tower = { version = "0.5", features = ["util"] }
 wiremock.workspace = true

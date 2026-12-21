@@ -503,3 +503,105 @@ async fn recovery_rejects_missing_journal_copies_and_divergent_unhashed_replicas
         Err(Error::Integrity("incomplete live recovery record"))
     ));
 }
+
+#[tokio::test]
+async fn legacy_inventory_is_authoritative_and_unknown_keys_stay_hidden() {
+    use minikv_core::{Deleted, key_to_path, rebuild::salvage_with_inventory};
+    let server = MockServer::start().await;
+    let volume = Volume::default();
+    for key in ["live", "unlinked", "deleted", "unknown"] {
+        volume
+            .0
+            .lock()
+            .unwrap()
+            .insert(key_to_path(key.as_bytes()), b"original".to_vec());
+    }
+    Mock::given(wiremock::matchers::any())
+        .respond_with(volume.clone())
+        .mount(&server)
+        .await;
+    let host = server.address().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        inventory.path(),
+        concat!(
+            "{\"key\":\"live\",\"state\":\"live\",\"content_type\":\"image/png\"}\n",
+            "{\"key\":\"unlinked\",\"state\":\"unlinked\"}\n",
+            "{\"key\":\"deleted\",\"state\":\"deleted\"}\n",
+            "{\"key\":\"gone\",\"state\":\"deleted\"}\n"
+        ),
+    )
+    .unwrap();
+    let state = persistent(&host, &dir);
+    salvage_with_inventory(state.clone(), Some(inventory.path()))
+        .await
+        .unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let recovered = persistent(&host, &fresh);
+    minikv_core::rebuild_all(recovered.clone()).await.unwrap();
+    for db in [state, recovered] {
+        let live = db.get_record(b"live").await.unwrap();
+        assert_eq!(live.deleted, Deleted::No);
+        assert_eq!(live.content_type.as_deref(), Some("image/png"));
+        assert_eq!(live.hash, Some(blake3::hash(b"original").to_string()));
+        for name in [b"unknown".as_slice(), b"unlinked"] {
+            let record = db.get_record(name).await.unwrap();
+            assert_eq!(record.deleted, Deleted::Soft);
+            assert_eq!(record.hash, live.hash);
+        }
+        for name in [b"deleted".as_slice(), b"gone"] {
+            assert_eq!(db.get_record(name).await.unwrap().deleted, Deleted::Hard);
+        }
+    }
+    let files = volume.0.lock().unwrap();
+    assert!(files.contains_key(&key_to_path(b"deleted")));
+    assert_eq!(
+        files.keys().filter(|name| name.ends_with(".json")).count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn invalid_inventory_is_rejected_before_publication() {
+    use minikv_core::{key_to_path, rebuild::salvage_with_inventory};
+    let server = MockServer::start().await;
+    let volume = Volume::default();
+    for key in ["a", "b"] {
+        volume
+            .0
+            .lock()
+            .unwrap()
+            .insert(key_to_path(key.as_bytes()), b"original".to_vec());
+    }
+    Mock::given(wiremock::matchers::any())
+        .respond_with(volume.clone())
+        .mount(&server)
+        .await;
+    let host = server.address().to_string();
+    for bad in [
+        r#"{"key":"a","state":"deleted"}"#.to_owned(),
+        r#"{"key":"absent","state":"live"}"#.to_owned(),
+        r#"{"key":"b","state":"live","content_type":"invalid"}"#.to_owned(),
+        format!(
+            r#"{{"key":"b","state":"live","blake3":"{}"}}"#,
+            blake3::hash(b"different")
+        ),
+        r#"{"key":"b","state":"live","typo":1}"#.to_owned(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!("{{\"key\":\"a\",\"state\":\"live\"}}\n{bad}\n"),
+        )
+        .unwrap();
+        assert!(
+            salvage_with_inventory(persistent(&host, &dir), Some(file.path()))
+                .await
+                .is_err()
+        );
+        assert!(minikv_core::storage::sqlite::SqliteStore::open(dir.path()).is_err());
+        assert_eq!(volume.0.lock().unwrap().len(), 2);
+    }
+}

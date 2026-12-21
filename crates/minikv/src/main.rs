@@ -46,15 +46,15 @@ async fn run(command: Command) -> Result<(), Error> {
         Command::Server(args) => {
             validate_server(&args)?;
             if args.cluster.etcd.is_empty() {
-                serve(args, None).await?;
+                serve(*args, None).await?;
             } else {
                 let owner = tokio::select! {
-                    cluster=Cluster::acquire(&args.cluster,args.common.db.clone())=>cluster?,
-                    ()=shutdown()=>return Ok(()),
+                    cluster = Cluster::acquire(&args.cluster, args.common.db.clone()) => cluster?,
+                    () = shutdown() => return Ok(()),
                 };
                 tokio::select! {
-                    result=owner.maintain()=>result?,
-                    result=serve(args,Some(&owner))=>result?,
+                    result = owner.maintain() => result?,
+                    result = serve(*args, Some(&owner)) => result?,
                 }
             }
         }
@@ -64,14 +64,15 @@ async fn run(command: Command) -> Result<(), Error> {
             expected_keys,
         } => {
             let state = open(common)?;
-            minikv_core::rebuild::require_unjournaled(&state).await?;
-            state.db.begin_restore()?;
-            leveldb::import(&source, state.db.as_ref(), expected_keys)?;
-            minikv_core::rebuild::checkpoint(&state).await?;
-            state.db.finish_restore(0)?;
+            let source = leveldb::Source::acquire(&source)?;
+            migrate(&state, &source, expected_keys).await?;
         }
-        Command::SalvageLegacy(args) => {
-            minikv_core::rebuild::salvage_legacy(Arc::new(open(args)?)).await?
+        Command::SalvageLegacy { common, inventory } => {
+            minikv_core::rebuild::salvage_with_inventory(
+                Arc::new(open(common)?),
+                inventory.as_deref(),
+            )
+            .await?
         }
         Command::Rebuild(args) => rebuild_all(Arc::new(open(args)?)).await?,
         Command::Rebalance(args) => rebalance_all(Arc::new(open(args)?)).await?,
@@ -162,12 +163,33 @@ fn configured(
     })
 }
 
+async fn migrate(state: &AppState, source: &leveldb::Source, expected: usize) -> Result<(), Error> {
+    minikv_core::rebuild::require_unjournaled(state).await?;
+    state.db.begin_restore()?;
+    source.import(state.db.as_ref(), expected)?;
+    minikv_core::rebuild::checkpoint(state).await?;
+    state.db.finish_restore(1)?;
+    Ok(())
+}
+
+async fn wait_for_source(path: &std::path::Path, wait: bool) -> Result<leveldb::Source, Error> {
+    loop {
+        match leveldb::Source::acquire(path) {
+            Err(minikv_core::Error::Busy) if wait => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 async fn serve(
     args: minikv_server::cli::ServerArgs,
     cluster: Option<&Cluster>,
 ) -> Result<(), Error> {
-    let mut state = if let Some(cluster) = cluster {
-        configured(args.common, cluster.store())?
+    // Retain the source lock for the entire lifetime of the upgraded process.
+    let (mut state, _legacy_lock) = if let Some(cluster) = cluster {
+        (configured(args.common, cluster.store())?, None)
     } else {
         let db = if args.wait_for_lock {
             tokio::select! {
@@ -179,11 +201,25 @@ async fn serve(
         };
         let new = db.is_new()?;
         let state = configured(args.common, Arc::new(db))?;
-        if new {
-            minikv_core::rebuild::require_empty_volumes(&state).await?;
+        if let Some(path) = &args.upgrade_from_leveldb {
+            if !new {
+                return Err(minikv_core::Error::NonEmptyDatabase.into());
+            }
+            let source = tokio::select! {
+                result = wait_for_source(path, args.wait_for_lock) => result?,
+                () = shutdown() => return Ok(()),
+            };
+            let expected = args.expected_keys.ok_or_else(|| {
+                minikv_core::Error::Configuration("missing expected key count".into())
+            })?;
+            migrate(&state, &source, expected).await?;
+            (state, Some(source))
+        } else {
+            if new {
+                minikv_core::rebuild::require_empty_volumes(&state).await?;
+            }
+            (state, None)
         }
-
-        state
     };
     state.vol_rewrite = state
         .volumes
