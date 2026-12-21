@@ -34,10 +34,15 @@ def certificates(root):
 
     common = ["-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
     openssl("req", "-new", "-x509", *common, "-days", "1", "-subj", "/CN=test-ca",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
             "-keyout", "ca.key", "-out", "ca.pem")
     openssl("req", "-new", *common, "-subj", "/CN=localhost",
             "-keyout", "node.key", "-out", "node.csr")
     (root / "extensions").write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "authorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\n"
         "subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=clientAuth,serverAuth\n"
     )
     openssl("x509", "-req", "-in", "node.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
@@ -45,6 +50,7 @@ def certificates(root):
     identity = root / "identity.pem"
     identity.write_bytes((root / "node.pem").read_bytes() + (root / "node.key").read_bytes())
     context = ssl.create_default_context(cafile=root / "ca.pem")
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
     context.load_cert_chain(identity)
     return context
 
@@ -75,6 +81,8 @@ def wait_ready(port, path="/", status=204, timeout=35):
         try:
             if call(port, "GET", path, timeout=1)[0] == status:
                 return
+        except ssl.SSLCertVerificationError:
+            raise
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(0.2)
